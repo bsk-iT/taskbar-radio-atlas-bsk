@@ -70,6 +70,11 @@ impl Client {
         }
         self.refresh(Some(&code), None)
     }
+    /// The per-country cache as last written, fresh or stale, without any request: the window
+    /// re-reads it when a background refresh rewrites it (RadioAtlas.qml countryCacheFile).
+    pub fn cached_country(&self, code: &str) -> Option<Vec<Station>> {
+        read_cache(&self.country_cache_path(code), Some(code)).map(|(rows, _)| rows)
+    }
     pub fn world_more(&self) -> Result<Vec<Station>, String> {
         self.fetch(&endpoint_random(500), 500, None).map(normalize)
     }

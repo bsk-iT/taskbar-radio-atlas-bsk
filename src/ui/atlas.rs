@@ -1,0 +1,686 @@
+//! Window state and rules: modes, station lists, selection, catalog fetching and error text
+//! (RadioAtlas.qml §3 of docs/spec/ui.md). Pure logic; the window performs the effects.
+
+use crate::model::{self, Station};
+use crate::state::State;
+
+pub const WORLD_LIMIT: usize = 5000;
+const EXPANSION_MISSES: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    World,
+    Favorites,
+    Recent,
+    Search,
+    Country,
+    Random,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    World,
+    Country(String),
+    Search(String),
+    /// Station ids to avoid.
+    Random(Vec<String>),
+}
+
+impl Request {
+    fn mode(&self) -> Mode {
+        match self {
+            Self::World => Mode::World,
+            Self::Country(_) => Mode::Country,
+            Self::Search(_) => Mode::Search,
+            Self::Random(_) => Mode::Random,
+        }
+    }
+    /// Same action and value (random exclusions are recomputed, so they don't count).
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Random(_), Self::Random(_)) => true,
+            _ => self == other,
+        }
+    }
+}
+
+/// What the window must do after a state change.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    Fetch(Request),
+    /// Play `stations[index]` with that list as the queue.
+    Play(Vec<Station>, usize),
+    /// Replace the search field's text.
+    SearchText(String),
+}
+
+#[derive(Default)]
+pub struct Atlas {
+    pub world: Vec<Station>,
+    results: Vec<Station>,
+    pub favorites: Vec<Station>,
+    pub recent: Vec<Station>,
+    mode: Option<Mode>,
+    pub search: String,
+    active_country: String,
+    active_country_name: String,
+    browsed_country: String,
+    country_cache_loaded: bool,
+    selected: Option<usize>,
+    pub keyboard_selection: bool,
+    fetching: Option<Request>,
+    queued: Option<Request>,
+    random_pending: bool,
+    last_random: String,
+    pub fetch_error: String,
+    pub local_error: String,
+    /// The playing station, from the player status (empty uuid when nothing plays).
+    playing: Option<Station>,
+    expansion_misses: u32,
+}
+
+impl Atlas {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode.unwrap_or(Mode::World)
+    }
+    pub fn display(&self) -> &[Station] {
+        match self.mode() {
+            Mode::Favorites => &self.favorites,
+            Mode::Recent => &self.recent,
+            _ => &self.results,
+        }
+    }
+    pub fn remote(&self) -> bool {
+        !matches!(self.mode(), Mode::Favorites | Mode::Recent)
+    }
+    pub fn fetching(&self) -> bool {
+        self.fetching.is_some() || self.queued.is_some()
+    }
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+    pub fn selected_station(&self) -> Option<&Station> {
+        self.selected.and_then(|i| self.display().get(i))
+    }
+    pub fn active_country(&self) -> (&str, &str) {
+        (&self.active_country, &self.active_country_name)
+    }
+    pub fn browsed_country(&self) -> &str {
+        &self.browsed_country
+    }
+    fn playing_uuid(&self) -> &str {
+        self.playing.as_ref().map_or("", |s| s.uuid.as_str())
+    }
+
+    /// Stations for the globe: the catalog plus the list on screen (RadioModel.mergeGeoStations).
+    pub fn geo_stations(&self) -> Vec<Station> {
+        crate::geo::merge_geo_stations(&self.world, self.display(), crate::geo::countries())
+    }
+
+    /// Map hint and empty-list text take this first (RadioAtlas.qml:1824-1844).
+    pub fn error(&self) -> &str {
+        if self.fetch_error.is_empty() {
+            &self.local_error
+        } else {
+            &self.fetch_error
+        }
+    }
+
+    pub fn empty_text(&self) -> String {
+        if !self.error().is_empty() {
+            return self.error().to_owned();
+        }
+        match self.mode() {
+            Mode::Favorites => "Nenhum favorito ainda. Selecione uma estação e aperte F.".into(),
+            Mode::Recent => "Nenhuma rádio ouvida ainda.".into(),
+            Mode::Search => format!("Nenhuma estação encontrada para “{}”.", self.search.trim()),
+            Mode::Country if !self.active_country_name.is_empty() => {
+                format!("Nenhuma estação funcionando em {}.", self.active_country_name)
+            }
+            Mode::Country => "Nenhuma estação funcionando neste país.".into(),
+            _ => "Nenhuma estação funcionando encontrada.".into(),
+        }
+    }
+
+    // ---- selection ----
+
+    pub fn set_selection(&mut self, index: Option<usize>, from_keyboard: bool) {
+        let count = self.display().len();
+        self.selected = index.filter(|_| count > 0).map(|i| i.min(count - 1));
+        if from_keyboard {
+            self.keyboard_selection = true;
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        let count = self.display().len() as isize;
+        if count == 0 {
+            return;
+        }
+        let next = match self.selected {
+            None if delta > 0 => 0,
+            None => count - 1,
+            Some(i) => (i as isize + delta).rem_euclid(count),
+        };
+        self.set_selection(Some(next as usize), true);
+    }
+
+    fn set_list(&mut self, mode: Mode, stations: Vec<Station>, preserve: bool) {
+        let keep = preserve.then(|| (self.selected_station().map(|s| s.uuid.clone()), self.keyboard_selection));
+        self.mode = Some(mode);
+        // Leaving random drops a pending auto-play (RadioAtlas.qml:33-34).
+        if mode != Mode::Random {
+            self.random_pending = false;
+        }
+        match mode {
+            Mode::Favorites => self.favorites = stations,
+            Mode::Recent => self.recent = stations,
+            _ => self.results = stations,
+        }
+        let (uuid, keyboard) = keep.unwrap_or_default();
+        self.keyboard_selection = keyboard;
+        let index = uuid.and_then(|u| model::index_by_uuid(self.display(), &u));
+        self.selected = index.or((!self.display().is_empty()).then_some(0));
+    }
+
+    /// The queue for playing the selected row (RadioAtlas.qml playStation): remote lists are cut
+    /// to 500 stations around it, saved lists play whole.
+    pub fn play_selected(&self) -> Option<Effect> {
+        let station = self.selected_station()?;
+        let rows = self.display();
+        if self.remote() {
+            let window = model::station_window(rows, &station.uuid, Some(500));
+            let index = model::index_by_uuid(&window, &station.uuid)?;
+            Some(Effect::Play(window, index))
+        } else {
+            Some(Effect::Play(rows.to_vec(), self.selected?))
+        }
+    }
+
+    // ---- modes ----
+
+    fn restore_playing_country(&mut self) {
+        let (code, name) =
+            self.playing.as_ref().map(|s| (s.country_code.clone(), s.country.clone())).unwrap_or_default();
+        self.active_country = code;
+        self.active_country_name = name;
+    }
+
+    fn leave_search(&mut self) -> Vec<Effect> {
+        self.queued = None;
+        self.restore_playing_country();
+        self.fetch_error.clear();
+        if self.search.is_empty() {
+            Vec::new()
+        } else {
+            self.search.clear();
+            vec![Effect::SearchText(String::new())]
+        }
+    }
+
+    pub fn show_world(&mut self, refresh: bool) -> Vec<Effect> {
+        let mut effects = self.leave_search();
+        self.local_error.clear();
+        self.set_list(Mode::World, self.world.clone(), false);
+        if refresh {
+            effects.extend(self.start_fetch(Request::World));
+        }
+        effects
+    }
+
+    pub fn show_saved(&mut self, mode: Mode) -> Vec<Effect> {
+        debug_assert!(matches!(mode, Mode::Favorites | Mode::Recent));
+        let effects = self.leave_search();
+        self.local_error.clear();
+        self.mode = Some(mode);
+        self.random_pending = false;
+        self.selected = (!self.display().is_empty()).then_some(0);
+        effects
+    }
+
+    /// Live filter of the catalog while typing; false when the text is blank.
+    pub fn preview_search(&mut self, text: &str) -> (bool, Vec<Effect>) {
+        let query = text.trim();
+        if query.is_empty() {
+            return (false, self.show_world(true));
+        }
+        self.search = text.to_owned();
+        self.restore_playing_country();
+        self.fetch_error.clear();
+        let rows = model::search_stations(&self.world, query, Some(150));
+        self.set_list(Mode::Search, rows, false);
+        (true, Vec::new())
+    }
+
+    /// Remote search (after the 300 ms debounce, or Enter).
+    pub fn search(&mut self, text: &str) -> Vec<Effect> {
+        let (ok, mut effects) = self.preview_search(text);
+        if ok {
+            effects.extend(self.start_fetch(Request::Search(text.trim().to_owned())));
+        }
+        effects
+    }
+
+    pub fn browse_country(&mut self, code: &str, name: &str) -> Vec<Effect> {
+        let code = code.to_ascii_uppercase();
+        if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_uppercase()) {
+            return Vec::new();
+        }
+        let name = if name.is_empty() {
+            crate::geo::countries().iter().find(|c| c.code == code).map(|c| c.name.clone()).unwrap_or_default()
+        } else {
+            name.to_owned()
+        };
+        self.queued = None;
+        if self.mode() != Mode::Country || self.browsed_country != code {
+            self.country_cache_loaded = false;
+        }
+        self.browsed_country = code.clone();
+        let cached = model::stations_for_country(&self.world, &code, Some(500));
+        self.world = model::prioritize_stations(&cached, &self.world, Some(WORLD_LIMIT));
+        self.set_list(Mode::Country, cached, false);
+        self.active_country = code.clone();
+        self.active_country_name = name.clone();
+        self.fetch_error.clear();
+        self.search = name.clone();
+        let mut effects = vec![Effect::SearchText(name)];
+        effects.extend(self.start_fetch(Request::Country(code)));
+        effects
+    }
+
+    /// A per-country cache file (re)written in the background (RadioAtlas.qml applyCountryCache).
+    pub fn apply_country_cache(&mut self, code: &str, rows: Vec<Station>) {
+        if self.mode() != Mode::Country || self.browsed_country != code || rows.len() > 25 {
+            return;
+        }
+        if rows.iter().any(|s| s.country_code != code) {
+            return;
+        }
+        self.country_cache_loaded = true;
+        self.apply_country_stations(code, &rows);
+    }
+
+    fn apply_country_stations(&mut self, code: &str, rows: &[Station]) {
+        if self.mode() != Mode::Country || self.browsed_country != code {
+            return;
+        }
+        let merged = model::merge_stations(&self.results, rows, Some(500));
+        self.world = model::prioritize_stations(rows, &self.world, Some(WORLD_LIMIT));
+        self.set_list(Mode::Country, merged, true);
+    }
+
+    pub fn tune_random(&mut self) -> Vec<Effect> {
+        let mut effects = self.leave_search();
+        self.set_list(Mode::Random, Vec::new(), false);
+        effects.extend(self.start_fetch(Request::Random(self.random_exclusions())));
+        effects
+    }
+
+    /// Playing, last random and recent ids, up to 32 (RadioAtlas.qml randomExclusions).
+    pub fn random_exclusions(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let candidates = [self.playing_uuid(), self.last_random.as_str()]
+            .into_iter()
+            .chain(self.recent.iter().map(|s| s.uuid.as_str()));
+        for uuid in candidates {
+            if out.len() >= 32 {
+                break;
+            }
+            let valid = (20..=64).contains(&uuid.len()) && uuid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+            if valid && !out.iter().any(|u| u == uuid) {
+                out.push(uuid.to_owned());
+            }
+        }
+        out
+    }
+
+    // ---- fetching ----
+
+    /// Returns the request to run now, or nothing when one is already running (the latest is
+    /// queued instead, RadioAtlas.qml startFetch).
+    fn start_fetch(&mut self, request: Request) -> Option<Effect> {
+        if matches!(request, Request::Random(_)) {
+            self.random_pending = true;
+        }
+        if let Some(running) = &self.fetching {
+            if running.same(&request) {
+                self.queued = None;
+            } else if !self.queued.as_ref().is_some_and(|q| q.same(&request)) {
+                self.queued = Some(request);
+            }
+            return None;
+        }
+        self.fetch_error.clear();
+        self.fetching = Some(request.clone());
+        Some(Effect::Fetch(request))
+    }
+
+    fn still_wanted(&self, request: &Request) -> bool {
+        self.mode() == request.mode()
+            && match request {
+                Request::World => true,
+                Request::Random(_) => self.random_pending,
+                Request::Search(text) => self.search.trim() == text,
+                Request::Country(code) => &self.browsed_country == code,
+            }
+    }
+
+    /// A fetch ended. `result` is the station list or an error.
+    pub fn fetch_done(&mut self, request: Request, result: Result<Vec<Station>, String>) -> Vec<Effect> {
+        self.fetching = None;
+        if let (Request::World, Ok(rows)) = (&request, &result) {
+            self.world = model::merge_stations(&self.world, rows, Some(WORLD_LIMIT));
+        }
+        if let Some(queued) = self.queued.take() {
+            if !self.still_wanted(&queued) {
+                return Vec::new();
+            }
+            let queued = match queued {
+                Request::Random(_) => Request::Random(self.random_exclusions()),
+                other => other,
+            };
+            return self.start_fetch(queued).into_iter().collect();
+        }
+        let play_random = matches!(request, Request::Random(_)) && self.random_pending;
+        if matches!(request, Request::Random(_)) {
+            self.random_pending = false;
+        }
+        if !self.still_wanted_done(&request) {
+            return Vec::new();
+        }
+        let rows = match result {
+            Ok(rows) => rows,
+            Err(_) => {
+                self.fetch_error = if self.display().is_empty() {
+                    "Radio Browser indisponível. Tente de novo em instantes.".into()
+                } else {
+                    "Mostrando estações em cache · Radio Browser indisponível".into()
+                };
+                return Vec::new();
+            }
+        };
+        match request {
+            Request::World => self.set_list(Mode::World, self.world.clone(), true),
+            Request::Country(code) => {
+                if !self.country_cache_loaded {
+                    self.apply_country_stations(&code, &rows);
+                }
+            }
+            Request::Search(_) => self.set_list(Mode::Search, rows, true),
+            Request::Random(_) => {
+                self.set_list(Mode::Random, rows, false);
+                if play_random {
+                    if let Some(first) = self.display().first() {
+                        self.last_random = first.uuid.clone();
+                        return self.play_selected().into_iter().collect();
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// Completion check: random no longer needs to be pending (it was just consumed).
+    fn still_wanted_done(&self, request: &Request) -> bool {
+        match request {
+            Request::Random(_) => self.mode() == Mode::Random,
+            other => self.still_wanted(other),
+        }
+    }
+
+    /// Whether another background catalog page may be fetched (RadioAtlas.qml:362-367).
+    pub fn can_expand(&self) -> bool {
+        !self.world.is_empty() && self.world.len() < WORLD_LIMIT && self.expansion_misses < EXPANSION_MISSES
+    }
+
+    pub fn reset_expansion(&mut self) {
+        self.expansion_misses = 0;
+    }
+
+    /// A background page ended; returns the delay before the next one, if any.
+    pub fn expansion_done(&mut self, result: Result<Vec<Station>, String>) -> Option<u32> {
+        self.expansion_misses += 1;
+        let delay = match result {
+            Ok(rows) if !rows.is_empty() => {
+                let before = self.world.len();
+                self.world = model::merge_stations(&self.world, &rows, Some(WORLD_LIMIT));
+                if self.world.len() > before {
+                    self.expansion_misses = 0;
+                    if self.mode() == Mode::World {
+                        self.set_list(Mode::World, self.world.clone(), true);
+                    }
+                    1600
+                } else {
+                    10_000
+                }
+            }
+            _ => 30_000,
+        };
+        self.can_expand().then_some(delay)
+    }
+
+    // ---- player and saved state ----
+
+    /// The player status changed. Returns true when a new station started (the caller focuses
+    /// the globe on it).
+    pub fn set_playing(&mut self, station: Option<Station>) -> bool {
+        let previous = self.playing_uuid().to_owned();
+        self.playing = station.filter(|s| !s.uuid.is_empty());
+        let uuid = self.playing_uuid().to_owned();
+        let changed = !uuid.is_empty() && uuid != previous;
+        if changed {
+            if let Some(index) = model::index_by_uuid(self.display(), &uuid) {
+                self.selected = Some(index);
+            }
+            self.restore_playing_country();
+        }
+        changed
+    }
+
+    /// A signal clicked on the globe: play it from the list on screen, or from the world list
+    /// when it is only in the catalog (RadioAtlas.qml activateMapStation).
+    pub fn activate_map_station(&mut self, uuid: &str) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let index = match model::index_by_uuid(self.display(), uuid) {
+            Some(index) => index,
+            None => {
+                let Some(index) = model::index_by_uuid(&self.world, uuid) else { return effects };
+                effects = self.show_world(false);
+                index
+            }
+        };
+        self.set_selection(Some(index), false);
+        effects.extend(self.play_selected());
+        effects
+    }
+
+    pub fn stop_requested(&mut self) {
+        self.random_pending = false;
+    }
+
+    /// Saved favorites/history (re)loaded (RadioAtlas.qml applyLocalState).
+    pub fn apply_state(&mut self, state: State) {
+        let keep = self.selected_station().map(|s| s.uuid.clone());
+        self.favorites = state.favorites;
+        self.recent = state.recent;
+        if !self.remote() {
+            let index = keep
+                .and_then(|u| model::index_by_uuid(self.display(), &u))
+                .or_else(|| model::index_by_uuid(self.display(), self.playing_uuid()));
+            let count = self.display().len();
+            self.selected = index.or(self.selected.filter(|_| count > 0).map(|i| i.min(count - 1)));
+        }
+    }
+
+    pub fn is_favorite(&self, uuid: &str) -> bool {
+        !uuid.is_empty() && self.favorites.iter().any(|s| s.uuid == uuid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn station(uuid: &str, code: &str) -> Station {
+        Station {
+            uuid: uuid.into(),
+            name: format!("Radio {uuid}"),
+            country_code: code.into(),
+            country: code.into(),
+            ..Default::default()
+        }
+    }
+
+    fn uuid(n: usize) -> String {
+        format!("{n:08x}-0000-0000-0000-000000000000")
+    }
+
+    #[test]
+    fn a_busy_fetch_queues_only_the_latest_request_and_revalidates_it() {
+        let mut atlas = Atlas::new();
+        assert_eq!(atlas.show_world(true), vec![Effect::Fetch(Request::World)]);
+        // Typing while the world loads: only the last search waits.
+        assert!(atlas.search("ja").is_empty());
+        assert!(atlas.search("jazz").is_empty());
+        assert!(atlas.fetching());
+        let effects = atlas.fetch_done(Request::World, Ok(vec![station("a", "US")]));
+        assert_eq!(effects, vec![Effect::Fetch(Request::Search("jazz".into()))]);
+        assert_eq!(atlas.world.len(), 1, "world rows merge even when the queue wins");
+        // A queued search the user abandoned is dropped.
+        atlas.search("rock");
+        atlas.show_saved(Mode::Favorites);
+        assert!(atlas.fetch_done(Request::Search("jazz".into()), Ok(vec![])).is_empty());
+        assert!(!atlas.fetching());
+        assert_eq!(atlas.mode(), Mode::Favorites);
+    }
+
+    #[test]
+    fn repeating_the_running_request_cancels_the_queue() {
+        let mut atlas = Atlas::new();
+        atlas.show_world(true);
+        atlas.search("jazz");
+        atlas.show_world(true);
+        assert!(atlas.fetch_done(Request::World, Ok(vec![])).is_empty());
+        assert!(!atlas.fetching());
+    }
+
+    #[test]
+    fn failures_keep_cached_rows_and_say_so() {
+        let mut atlas = Atlas::new();
+        atlas.world = vec![station("a", "US")];
+        atlas.show_world(true);
+        atlas.fetch_done(Request::World, Err("down".into()));
+        assert_eq!(atlas.error(), "Mostrando estações em cache · Radio Browser indisponível");
+        assert_eq!(atlas.display().len(), 1);
+        atlas.search("zzz");
+        atlas.fetch_done(Request::Search("zzz".into()), Err("down".into()));
+        assert_eq!(atlas.empty_text(), "Radio Browser indisponível. Tente de novo em instantes.");
+    }
+
+    #[test]
+    fn random_plays_its_first_row_unless_stopped_meanwhile() {
+        let mut atlas = Atlas::new();
+        let effects = atlas.tune_random();
+        assert!(matches!(&effects[..], [Effect::Fetch(Request::Random(_))]));
+        let rows = vec![station(&uuid(1), "BR"), station(&uuid(2), "AR")];
+        let effects = atlas.fetch_done(Request::Random(vec![]), Ok(rows.clone()));
+        match &effects[..] {
+            [Effect::Play(queue, index)] => assert_eq!(queue[*index].uuid, uuid(1)),
+            other => panic!("{other:?}"),
+        }
+        assert!(atlas.random_exclusions().contains(&uuid(1)));
+        atlas.tune_random();
+        atlas.stop_requested();
+        assert!(atlas.fetch_done(Request::Random(vec![]), Ok(rows)).is_empty());
+        assert_eq!(atlas.display().len(), 2, "the list still shows");
+    }
+
+    #[test]
+    fn country_browse_shows_cached_rows_then_merges_the_fetch() {
+        let mut atlas = Atlas::new();
+        atlas.world = vec![station("a", "US"), station("b", "BR")];
+        let effects = atlas.browse_country("br", "");
+        assert_eq!(effects[0], Effect::SearchText("Brazil".into()));
+        assert_eq!(effects[1], Effect::Fetch(Request::Country("BR".into())));
+        assert_eq!(atlas.display().len(), 1);
+        assert_eq!(atlas.world[0].uuid, "b", "browsed country first in the catalog");
+        atlas.fetch_done(Request::Country("BR".into()), Ok(vec![station("c", "BR")]));
+        assert_eq!(atlas.display().iter().map(|s| s.uuid.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+        // A cache for another country, or with foreign rows, is ignored.
+        atlas.apply_country_cache("BR", vec![station("d", "US")]);
+        atlas.apply_country_cache("AR", vec![station("e", "AR")]);
+        assert_eq!(atlas.display().len(), 2);
+        assert_eq!(atlas.empty_text(), "Nenhuma estação funcionando em Brazil.");
+    }
+
+    #[test]
+    fn selection_wraps_and_survives_list_updates() {
+        let mut atlas = Atlas::new();
+        atlas.world = vec![station("a", "US"), station("b", "US"), station("c", "US")];
+        atlas.show_world(false);
+        assert_eq!(atlas.selected(), Some(0));
+        atlas.move_selection(-1);
+        assert_eq!(atlas.selected(), Some(2));
+        assert!(atlas.keyboard_selection);
+        // New catalog rows keep the selected station selected.
+        atlas.show_world(true);
+        atlas.move_selection(1);
+        atlas.fetch_done(Request::World, Ok(vec![station("z", "US")]));
+        assert_eq!(atlas.selected_station().map(|s| s.uuid.as_str()), Some("b"));
+    }
+
+    #[test]
+    fn remote_lists_play_a_window_saved_lists_play_whole() {
+        let mut atlas = Atlas::new();
+        atlas.world = (0..700).map(|i| station(&format!("s{i}"), "US")).collect();
+        atlas.show_world(false);
+        atlas.set_selection(Some(650), false);
+        match atlas.play_selected() {
+            Some(Effect::Play(queue, index)) => {
+                assert_eq!(queue.len(), 500);
+                assert_eq!(queue[index].uuid, "s650");
+            }
+            other => panic!("{other:?}"),
+        }
+        atlas.apply_state(State {
+            favorites: atlas.world[..3].to_vec(),
+            recent: vec![],
+            volume: 70,
+            output: String::new(),
+            allow_fake_ip: false,
+        });
+        atlas.show_saved(Mode::Favorites);
+        atlas.set_selection(Some(2), false);
+        assert!(matches!(atlas.play_selected(), Some(Effect::Play(q, 2)) if q.len() == 3));
+    }
+
+    #[test]
+    fn expansion_stops_after_three_empty_pages() {
+        let mut atlas = Atlas::new();
+        atlas.world = vec![station("a", "US")];
+        assert_eq!(atlas.expansion_done(Ok(vec![station("b", "US")])), Some(1600));
+        assert_eq!(atlas.expansion_done(Ok(vec![station("b", "US")])), Some(10_000));
+        assert_eq!(atlas.expansion_done(Err("down".into())), Some(30_000));
+        assert_eq!(atlas.expansion_done(Ok(vec![])), None);
+        atlas.reset_expansion();
+        assert!(atlas.can_expand());
+    }
+
+    #[test]
+    fn empty_texts_follow_the_mode() {
+        let mut atlas = Atlas::new();
+        atlas.show_saved(Mode::Recent);
+        assert_eq!(atlas.empty_text(), "Nenhuma rádio ouvida ainda.");
+        atlas.search("xyz");
+        assert_eq!(atlas.empty_text(), "Nenhuma estação encontrada para “xyz”.");
+        // Clearing the search returns to the world list and asks for the catalog.
+        let (ok, effects) = atlas.preview_search("  ");
+        assert!(!ok);
+        assert_eq!(atlas.mode(), Mode::World);
+        assert!(effects.contains(&Effect::SearchText(String::new())));
+    }
+}

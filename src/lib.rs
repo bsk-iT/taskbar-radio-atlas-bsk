@@ -1,6 +1,7 @@
 //! Shared core of taskbar-radio-atlas-bsk.
 
 pub mod api;
+pub mod favicon;
 pub mod geo;
 pub mod model;
 pub mod net;

@@ -1,0 +1,2442 @@
+//! The Radio Atlas window (docs/spec/ui.md §2–§4): header with search, the globe, the station
+//! list and the player, drawn with Direct2D. The search box is a native EDIT child (IME, paste
+//! and selection come with it). Catalog requests and logos run on worker threads.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Instant, SystemTime};
+
+use taskbar_radio_atlas_bsk::{
+    api::Client,
+    favicon::{self, Logo},
+    model::{self, Station},
+    player::{self, Output, Player, Status},
+    smtc::{Button, MediaControls},
+    state::StateStore,
+    ui::{
+        atlas::{Atlas, Effect, Mode, Request},
+        draw::{color, d2d, glyph, Align, Canvas, Fonts},
+        globe::{Camera, Cursor, Event, Globe},
+        globe_paint::{target_properties, GlobePainter},
+        layout::{self, Layout, Rect},
+        theme::{mix, Theme},
+    },
+};
+use windows::core::{w, Interface, Result, HSTRING, PCWSTR};
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETCUEBANNER, EM_SETSEL, WM_MOUSELEAVE};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const WM_STATUS: u32 = WM_APP + 1;
+const WM_DONE: u32 = WM_APP + 2;
+
+const TIMER_SEARCH: usize = 1;
+const TIMER_EXPAND: usize = 2;
+const TIMER_VOLUME: usize = 3;
+const TIMER_TOOLTIP: usize = 4;
+const TIMER_COPIED: usize = 5;
+const TIMER_COUNTRY: usize = 6;
+
+const TOOLTIP_DELAY: u32 = 500;
+const RESIZE_BORDER: f32 = 6.0;
+const LOGO_PIXELS: u32 = (layout::LOGO * 2.0) as u32;
+
+/// Results from worker threads.
+enum Done {
+    Fetch(Request, std::result::Result<Vec<Station>, String>),
+    Expand(std::result::Result<Vec<Station>, String>),
+    Logo(String, std::result::Result<Logo, String>),
+    Outputs(std::result::Result<Vec<Output>, String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    None,
+    Caption,
+    Search,
+    Random,
+    Help,
+    Close,
+    ZoomIn,
+    ZoomOut,
+    Globe,
+    Tab(usize),
+    Row(usize),
+    RowFavorite(usize),
+    Scrollbar,
+    Track,
+    PlayingFavorite,
+    Previous,
+    PlayPause,
+    Next,
+    Stop,
+    Mute,
+    Slider,
+    Output,
+    OutputRow(usize),
+    Menu,
+    HelpPane,
+}
+
+/// Keyboard focus order for Tab (Qt's focus chain in the original). `None` in `App::focus`
+/// is the list's key catcher.
+const FOCUS_ORDER: [Hit; 18] = [
+    Hit::Search,
+    Hit::Random,
+    Hit::Help,
+    Hit::Close,
+    Hit::ZoomIn,
+    Hit::ZoomOut,
+    Hit::Tab(0),
+    Hit::Tab(1),
+    Hit::Tab(2),
+    Hit::None,
+    Hit::PlayingFavorite,
+    Hit::Previous,
+    Hit::PlayPause,
+    Hit::Next,
+    Hit::Stop,
+    Hit::Mute,
+    Hit::Slider,
+    Hit::Output,
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Drag {
+    None,
+    Globe,
+    Slider,
+    Scroll {
+        grab: f32,
+    },
+    /// A pressed control; the click lands on release over the same control.
+    Press(Hit),
+}
+
+/// Calls that send messages back to this window; they run after the app borrow is released.
+enum Deferred {
+    EditText(String),
+    Focus(HWND),
+    Place(HWND, RECT),
+}
+
+struct App {
+    hwnd: HWND,
+    edit: HWND,
+    edit_font: HFONT,
+    /// DPI of `edit_font` and the last EDIT placement, so relayouts touch the EDIT only on change.
+    edit_dpi: f32,
+    edit_rect: RECT,
+    edit_brush: HBRUSH,
+    factory: ID2D1Factory,
+    target: Option<ID2D1HwndRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    logo_bitmap: Option<ID2D1Bitmap>,
+    painter: GlobePainter,
+    fonts: Rc<Fonts>,
+    globe: Globe,
+    atlas: Atlas,
+    layout: Layout,
+    theme: Theme,
+    dpi: f32,
+    client: Client,
+    store: Option<StateStore>,
+    allow_fake_ip: bool,
+    player: Player,
+    controls: Option<MediaControls>,
+    status: Status,
+    recorded: String,
+    clicked: String,
+    player_error: String,
+    volume: u8,
+    volume_pending: bool,
+    outputs: Vec<Output>,
+    outputs_loaded: bool,
+    outputs_error: String,
+    menu_open: bool,
+    menu_scroll: f32,
+    help: bool,
+    help_scroll: f32,
+    scroll: f32,
+    hover: Hit,
+    focus: Option<Hit>,
+    focus_visible: bool,
+    mouse: (f32, f32),
+    tracking: bool,
+    drag: Drag,
+    /// Station uuid or output id under a pressed row, so a list that changed before release
+    /// cannot turn the click into another row's action.
+    press_key: Option<String>,
+    tooltip: bool,
+    copied: bool,
+    logo: Option<(String, Logo)>,
+    logo_requested: String,
+    country_stamp: Option<SystemTime>,
+    tx: Sender<Done>,
+    rx: Receiver<Done>,
+    deferred: Vec<Deferred>,
+    immediate: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// The EDIT's own window procedure, readable while the app is borrowed.
+    static EDIT_PROC: Cell<isize> = const { Cell::new(0) };
+}
+
+pub fn run(client: Client, bench: bool) -> std::result::Result<(), String> {
+    unsafe { open(client, bench).map_err(|e| e.to_string()) }
+}
+
+unsafe fn open(client: Client, bench: bool) -> Result<()> {
+    // The media controls need a UI thread in a single-threaded apartment.
+    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    let instance = GetModuleHandleW(None)?;
+    let class = w!("TaskbarRadioAtlasBskWindow");
+    RegisterClassW(&WNDCLASSW {
+        style: CS_DBLCLKS,
+        lpfnWndProc: Some(window_proc),
+        hInstance: instance.into(),
+        lpszClassName: class,
+        hCursor: LoadCursorW(None, IDC_ARROW)?,
+        hIcon: LoadIconW(instance, PCWSTR(1 as _)).unwrap_or_default(),
+        ..Default::default()
+    });
+
+    // Centred on the monitor under the cursor, sized from its work area (ui.md §2.1).
+    let mut cursor = POINT::default();
+    let _ = GetCursorPos(&mut cursor);
+    let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = GetMonitorInfoW(monitor, &mut info);
+    let (mut dpi_x, mut dpi_y) = (96, 96);
+    let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+    let scale = dpi_x as f32 / 96.0;
+    let work = info.rcWork;
+    let (w, h) =
+        layout::preferred_size((work.right - work.left) as f32 / scale, (work.bottom - work.top) as f32 / scale);
+    let (pw, ph) = ((w * scale) as i32, (h * scale) as i32);
+    let x = work.left + (work.right - work.left - pw) / 2;
+    let y = work.top + (work.bottom - work.top - ph) / 2;
+    let style = WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    let hwnd = CreateWindowExW(
+        WINDOW_EX_STYLE::default(),
+        class,
+        w!("Radio Atlas"),
+        style,
+        x,
+        y,
+        pw,
+        ph,
+        None,
+        None,
+        instance,
+        None,
+    )?;
+    let corner = DWMWCP_ROUND;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &corner as *const _ as *const _,
+        size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+    );
+
+    let edit = CreateWindowExW(
+        WINDOW_EX_STYLE::default(),
+        w!("EDIT"),
+        None,
+        WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        0,
+        0,
+        0,
+        0,
+        hwnd,
+        None,
+        instance,
+        None,
+    )?;
+    SendMessageW(edit, EM_LIMITTEXT, WPARAM(128), LPARAM(0));
+    let cue = HSTRING::from("Buscar estação, país ou gênero");
+    SendMessageW(edit, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.as_ptr() as isize));
+    EDIT_PROC.set(SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize));
+
+    let store = StateStore::new().ok();
+    let saved = store.as_ref().map(|s| s.load());
+    let (volume, output, allow_fake_ip) = match &saved {
+        Some(Ok(state)) => (state.volume, state.output.clone(), state.allow_fake_ip),
+        _ => (70, String::new(), false),
+    };
+    let raw = hwnd.0 as isize;
+    let player = Player::new(volume, &output, move || {
+        let _ = PostMessageW(HWND(raw as _), WM_STATUS, WPARAM(0), LPARAM(0));
+    });
+    let buttons = player.clone();
+    let controls = MediaControls::new(hwnd, move |button| match button {
+        Button::Play => buttons.resume(),
+        Button::Pause => buttons.pause(),
+        Button::Stop => buttons.stop(),
+        Button::Next => buttons.next(),
+        Button::Previous => buttons.previous(),
+    })
+    .map_err(|e| eprintln!("media controls unavailable: {e}"))
+    .ok();
+
+    let dpi = GetDpiForWindow(hwnd) as f32;
+    let mut globe = Globe::new(taskbar_radio_atlas_bsk::geo::countries());
+    globe.set_drag_threshold(GetSystemMetrics(SM_CXDRAG) as f64 * 96.0 / dpi as f64);
+    let (tx, rx) = mpsc::channel();
+    let mut atlas = Atlas::new();
+    match saved {
+        Some(Ok(state)) => atlas.apply_state(state),
+        Some(Err(_)) | None => atlas.local_error = "Não foi possível carregar as estações salvas".into(),
+    }
+    let theme = Theme::system();
+    let app = App {
+        hwnd,
+        edit,
+        edit_font: HFONT::default(),
+        edit_dpi: 0.0,
+        edit_rect: RECT::default(),
+        edit_brush: HBRUSH::default(),
+        factory: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
+        target: None,
+        brush: None,
+        logo_bitmap: None,
+        painter: GlobePainter::new()?,
+        fonts: Rc::new(Fonts::new()?),
+        globe,
+        atlas,
+        layout: Layout::default(),
+        theme,
+        dpi,
+        client,
+        store,
+        allow_fake_ip,
+        player: player.clone(),
+        controls,
+        // The player's starting status, so the first change (even to volume 0) is saved.
+        status: player.status(),
+        recorded: String::new(),
+        clicked: String::new(),
+        player_error: String::new(),
+        volume,
+        volume_pending: false,
+        outputs: Vec::new(),
+        outputs_loaded: false,
+        outputs_error: String::new(),
+        menu_open: false,
+        menu_scroll: 0.0,
+        help: false,
+        help_scroll: 0.0,
+        scroll: 0.0,
+        hover: Hit::None,
+        focus: None,
+        focus_visible: false,
+        mouse: (-1.0, -1.0),
+        tracking: false,
+        drag: Drag::None,
+        press_key: None,
+        tooltip: false,
+        copied: false,
+        logo: None,
+        logo_requested: String::new(),
+        country_stamp: None,
+        tx,
+        rx,
+        deferred: Vec::new(),
+        immediate: bench,
+    };
+    APP.with(|cell| *cell.borrow_mut() = Some(app));
+    with_app(|app| {
+        app.apply_theme();
+        app.relayout();
+        if bench {
+            app.atlas.world = bench_stations();
+            let effects = app.atlas.show_world(false);
+            app.run_effects(effects);
+        } else {
+            let effects = app.atlas.show_world(true);
+            app.run_effects(effects);
+            app.schedule_expansion(800);
+        }
+        app.sync_globe();
+    });
+    flush();
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = SetFocus(hwnd);
+    if bench {
+        let result = run_bench();
+        let _ = DestroyWindow(hwnd);
+        APP.with(|cell| cell.borrow_mut().take());
+        player.quit();
+        return result;
+    }
+    let mut message = MSG::default();
+    while GetMessageW(&mut message, None, 0, 0).as_bool() {
+        let _ = TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    APP.with(|cell| cell.borrow_mut().take());
+    player.quit();
+    Ok(())
+}
+
+/// The spike's synthetic grid (docs/spikes/globe.md §4), so timings compare across phases.
+fn bench_stations() -> Vec<Station> {
+    (0..5000)
+        .map(|i| Station {
+            uuid: format!("s{i}"),
+            name: format!("Estação {i}"),
+            country_code: "BR".into(),
+            latitude: Some(((i * 37) % 17000) as f64 / 100.0 - 85.0),
+            longitude: Some(((i * 67) % 36000) as f64 / 100.0 - 180.0),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// Whole-window paint time at the spike's three cameras.
+unsafe fn run_bench() -> Result<()> {
+    for (scale, latitude, longitude) in [(1.0, 18.0, -20.0), (3.0, 40.0, 10.0), (12.0, 40.0, 10.0)] {
+        let mut times = Vec::with_capacity(600);
+        for frame in 0..660 {
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            let elapsed = APP.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let app = borrow.as_mut().expect("app");
+                app.globe.camera = Camera { latitude, longitude: longitude + frame as f64 * 0.5, scale };
+                let start = Instant::now();
+                app.render()?;
+                Ok::<f64, windows::core::Error>(start.elapsed().as_secs_f64() * 1000.0)
+            })?;
+            if frame >= 60 {
+                times.push(elapsed);
+            }
+        }
+        let mean = times.iter().sum::<f64>() / times.len() as f64;
+        times.sort_by(f64::total_cmp);
+        println!("scale {scale}: frame mean {mean:.3} ms, p95 {:.3} ms", times[times.len() * 95 / 100]);
+    }
+    Ok(())
+}
+
+fn with_app<T: Default>(f: impl FnOnce(&mut App) -> T) -> T {
+    APP.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut borrow) => borrow.as_mut().map(f).unwrap_or_default(),
+        Err(_) => T::default(),
+    })
+}
+
+/// Runs calls that re-enter the window procedure, outside the app borrow.
+unsafe fn flush() {
+    loop {
+        let batch = with_app(|app| std::mem::take(&mut app.deferred));
+        if batch.is_empty() {
+            return;
+        }
+        for call in batch {
+            match call {
+                Deferred::EditText(text) => {
+                    let edit = with_app(|app| {
+                        app.suppress_edit(true);
+                        app.edit.0 as isize
+                    });
+                    let _ = SetWindowTextW(HWND(edit as _), &HSTRING::from(text.as_str()));
+                    with_app(|app| app.suppress_edit(false));
+                }
+                Deferred::Focus(hwnd) => {
+                    let _ = SetFocus(hwnd);
+                }
+                Deferred::Place(hwnd, r) => {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static SUPPRESS: Cell<bool> = const { Cell::new(false) };
+}
+
+impl App {
+    fn suppress_edit(&self, on: bool) {
+        SUPPRESS.set(on);
+    }
+
+    fn px(&self, v: f32) -> i32 {
+        (v * self.dpi / 96.0).round() as i32
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    // ---- theme, layout ----
+
+    fn apply_theme(&mut self) {
+        self.theme = Theme::system();
+        unsafe {
+            let dark = BOOL::from(!self.theme.light);
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const _ as *const _,
+                size_of::<BOOL>() as u32,
+            );
+            if !self.edit_brush.is_invalid() {
+                let _ = DeleteObject(self.edit_brush);
+            }
+            self.edit_brush = CreateSolidBrush(colorref(self.theme.control_fill()));
+            let _ = InvalidateRect(self.edit, None, true);
+        }
+        self.invalidate();
+    }
+
+    fn edit_font(&mut self) {
+        if self.edit_dpi == self.dpi {
+            return;
+        }
+        self.edit_dpi = self.dpi;
+        unsafe {
+            if !self.edit_font.is_invalid() {
+                let _ = DeleteObject(self.edit_font);
+            }
+            self.edit_font = CreateFontW(
+                -self.px(13.0),
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                CLEARTYPE_QUALITY.0 as u32,
+                0,
+                w!("Segoe UI"),
+            );
+            SendMessageW(self.edit, WM_SETFONT, WPARAM(self.edit_font.0 as usize), LPARAM(1));
+        }
+    }
+
+    fn client_size(&self) -> (f32, f32) {
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rect);
+        }
+        let scale = 96.0 / self.dpi;
+        (rect.right as f32 * scale, rect.bottom as f32 * scale)
+    }
+
+    fn relayout(&mut self) {
+        let (w, h) = self.client_size();
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let tabs = ["Mundo", "Favoritos", "Recentes"].map(|t| self.fonts.measure(t, &self.fonts.caption));
+        let count = self.fonts.measure(&self.signal_text(), &self.fonts.caption);
+        self.layout = Layout::new(w, h, tabs, count, self.track_visible());
+        let g = self.layout.globe;
+        self.globe.set_size(g.w as f64, g.h as f64);
+        self.scroll = self.scroll.clamp(0.0, self.layout.max_scroll(self.atlas.display().len()));
+        self.clamp_menu_scroll();
+        self.edit_font();
+        let s = self.layout.search;
+        let edit_h = self.px(18.0);
+        let top = self.px(s.y) + (self.px(s.h) - edit_h) / 2;
+        let rect =
+            RECT { left: self.px(s.x + layout::MD), top, right: self.px(s.right() - layout::MD), bottom: top + edit_h };
+        if rect != self.edit_rect {
+            self.edit_rect = rect;
+            self.deferred.push(Deferred::Place(self.edit, rect));
+        }
+        self.invalidate();
+    }
+
+    fn signal_text(&self) -> String {
+        let n = self.globe.stations().len();
+        if n == 1 {
+            "1 sinal".into()
+        } else {
+            format!("{n} sinais")
+        }
+    }
+
+    fn track_visible(&self) -> bool {
+        self.status.running && !self.status.stopped && !self.track().0.is_empty()
+    }
+
+    /// (line, copy text) of the playing track.
+    fn track(&self) -> (String, String) {
+        let name = self.status.station.as_ref().map_or("", |s| s.name.as_str());
+        let parts = model::track_parts(&self.status.title, name);
+        if parts.title.is_empty() {
+            return (String::new(), String::new());
+        }
+        if parts.artist.is_empty() {
+            (parts.title.clone(), parts.title)
+        } else {
+            (format!("{} · {}", parts.title, parts.artist), format!("{} - {}", parts.artist, parts.title))
+        }
+    }
+
+    // ---- globe and effects ----
+
+    /// Stations on the globe follow the catalog and the list on screen.
+    fn sync_globe(&mut self) {
+        let before = self.globe.stations().len();
+        self.globe.set_stations(self.atlas.geo_stations());
+        if self.globe.stations().len() != before {
+            self.relayout();
+        }
+        self.sync_marks();
+    }
+
+    /// The globe's highlighted signal (playing, else selected) and country.
+    fn sync_marks(&mut self) {
+        let selected = self
+            .status
+            .running
+            .then(|| self.status.station.as_ref().map(|s| s.uuid.clone()))
+            .flatten()
+            .or_else(|| self.atlas.selected_station().map(|s| s.uuid.clone()))
+            .unwrap_or_default();
+        self.globe.set_selected(&selected);
+        self.globe.set_active_country(self.atlas.active_country().0);
+        self.invalidate();
+    }
+
+    fn run_effects(&mut self, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Fetch(request) => {
+                    let (client, tx, hwnd) = (self.client.clone(), self.tx.clone(), self.hwnd.0 as isize);
+                    std::thread::spawn(move || {
+                        let result = match &request {
+                            Request::World => client.world(),
+                            Request::Country(code) => client.country(code),
+                            Request::Search(text) => client.search(text),
+                            Request::Random(excluded) => {
+                                client.random(&excluded.iter().map(String::as_str).collect::<Vec<_>>())
+                            }
+                        };
+                        let _ = tx.send(Done::Fetch(request, result));
+                        unsafe {
+                            let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
+                        }
+                    });
+                }
+                Effect::Play(stations, index) => {
+                    self.player_error.clear();
+                    if let Some(station) = stations.get(index) {
+                        self.focus_station(station);
+                    }
+                    self.player.play(stations, index);
+                }
+                Effect::SearchText(text) => self.deferred.push(Deferred::EditText(text)),
+            }
+        }
+        self.country_watch();
+        self.reveal_selection();
+        self.sync_globe();
+    }
+
+    /// Spins the globe to a station (or its country), like highlightStationCountry(…, true).
+    fn focus_station(&mut self, station: &Station) {
+        match (station.latitude, station.longitude) {
+            (Some(lat), Some(lon)) if lat.is_finite() && lon.is_finite() => self.globe.focus_coordinate(lat, lon),
+            _ if !station.country_code.is_empty() => self.globe.focus_country(&station.country_code),
+            _ => {}
+        }
+    }
+
+    fn schedule_expansion(&self, delay: u32) {
+        unsafe {
+            SetTimer(self.hwnd, TIMER_EXPAND, delay.max(500), None);
+        }
+    }
+
+    fn expand(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_EXPAND);
+        }
+        if !self.atlas.can_expand() {
+            return;
+        }
+        let (client, tx, hwnd) = (self.client.clone(), self.tx.clone(), self.hwnd.0 as isize);
+        std::thread::spawn(move || {
+            let _ = tx.send(Done::Expand(client.world_more()));
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    /// Watches the browsed country's cache file while a country list shows: background
+    /// refreshes rewrite it (RadioAtlas.qml countryCacheFile watcher).
+    fn country_watch(&mut self) {
+        unsafe {
+            if self.atlas.mode() == Mode::Country {
+                SetTimer(self.hwnd, TIMER_COUNTRY, 2000, None);
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_COUNTRY);
+                self.country_stamp = None;
+            }
+        }
+    }
+
+    fn check_country_cache(&mut self) {
+        let code = self.atlas.browsed_country().to_owned();
+        if self.atlas.mode() != Mode::Country || code.is_empty() {
+            return;
+        }
+        let stamp = std::fs::metadata(self.client.country_cache_path(&code)).and_then(|m| m.modified()).ok();
+        if stamp.is_none() || stamp == self.country_stamp {
+            return;
+        }
+        self.country_stamp = stamp;
+        if let Some(rows) = self.client.cached_country(&code) {
+            self.atlas.apply_country_cache(&code, rows);
+            self.sync_globe();
+        }
+    }
+
+    fn drain(&mut self) {
+        while let Ok(done) = self.rx.try_recv() {
+            match done {
+                Done::Fetch(request, result) => {
+                    let world = request == Request::World && result.is_ok();
+                    let effects = self.atlas.fetch_done(request, result);
+                    if world {
+                        self.schedule_expansion(1200);
+                    }
+                    self.run_effects(effects);
+                }
+                Done::Expand(result) => {
+                    if let Some(delay) = self.atlas.expansion_done(result) {
+                        self.schedule_expansion(delay);
+                    }
+                    self.sync_globe();
+                }
+                Done::Logo(uuid, result) => {
+                    if uuid == self.logo_requested {
+                        self.logo = result.ok().map(|logo| (uuid, logo));
+                        self.logo_bitmap = None;
+                        self.invalidate();
+                    }
+                }
+                Done::Outputs(result) => {
+                    let focused = match self.focus {
+                        Some(Hit::OutputRow(i)) => Some(self.output_id(i)),
+                        _ => None,
+                    };
+                    self.outputs_loaded = true;
+                    match result {
+                        Ok(outputs) => {
+                            self.outputs = outputs;
+                            self.outputs_error.clear();
+                        }
+                        Err(_) => {
+                            self.outputs.clear();
+                            self.outputs_error = "Saídas de áudio indisponíveis".into();
+                        }
+                    }
+                    // Keep keyboard focus on the same device; a vanished one hands it to the
+                    // speaker button (RadioAtlas.qml setAudioOutputs).
+                    if let Some(id) = focused.flatten() {
+                        let row = (0..self.menu_rows()).find(|&i| self.output_id(i).as_deref() == Some(id.as_str()));
+                        self.focus = Some(row.map_or(Hit::Output, Hit::OutputRow));
+                        if let Some(row) = row {
+                            self.reveal_output(row);
+                        }
+                    }
+                    self.clamp_menu_scroll();
+                    self.invalidate();
+                }
+            }
+        }
+    }
+
+    /// A shorter device list or a taller window must not leave the menu scrolled past its end.
+    fn clamp_menu_scroll(&mut self) {
+        let (_, list) = self.menu_layout();
+        let max = (self.menu_rows() as f32 * layout::OUTPUT_ROW - list.h).max(0.0);
+        self.menu_scroll = self.menu_scroll.min(max);
+    }
+
+    // ---- player ----
+
+    fn on_status(&mut self) {
+        let status = self.player.status();
+        let uuid = status.station.as_ref().map(|s| s.uuid.clone()).unwrap_or_default();
+        if let Some(controls) = &self.controls {
+            if let Err(e) = controls.update(&status) {
+                eprintln!("media controls: {e}");
+            }
+        }
+        if let Some(store) = &self.store {
+            if status.volume != self.status.volume {
+                let _ = store.set_volume(status.volume as u32);
+            }
+            if status.output != self.status.output {
+                let _ = store.set_output(&status.output);
+            }
+            // One history entry per play, once audio arrived (RadioAtlas.qml applyPlayerState).
+            if status.loaded && uuid != self.recorded {
+                if let Some(station) = &status.station {
+                    match store.played(station) {
+                        Ok(state) => {
+                            self.atlas.apply_state(state);
+                            if self.atlas.local_error == "Não foi possível atualizar o histórico" {
+                                self.atlas.local_error.clear();
+                            }
+                        }
+                        Err(_) => self.atlas.local_error = "Não foi possível atualizar o histórico".into(),
+                    }
+                }
+                self.recorded = uuid.clone();
+            }
+        }
+        if !status.running {
+            self.recorded.clear();
+        }
+        let playing = status.running && !status.stopped && status.error.is_empty();
+        if playing && uuid != self.clicked {
+            self.client.click(&uuid);
+            self.clicked = uuid.clone();
+        } else if !playing {
+            self.clicked.clear();
+        }
+        if !self.volume_pending {
+            self.volume = status.volume;
+        }
+        let track_before = self.track_visible();
+        let station = status.running.then(|| status.station.clone()).flatten();
+        if self.atlas.set_playing(station.clone()) {
+            if let Some(station) = &station {
+                self.focus_station(station);
+            }
+            self.reveal_selection();
+        }
+        self.status = status;
+        self.request_logo();
+        if self.track_visible() != track_before {
+            self.relayout();
+        }
+        self.sync_globe();
+    }
+
+    fn request_logo(&mut self) {
+        let station = self.status.station.as_ref().filter(|_| self.status.running && !self.status.stopped);
+        let (uuid, url) = station.map(|s| (s.uuid.clone(), s.favicon.clone())).unwrap_or_default();
+        if uuid == self.logo_requested {
+            return;
+        }
+        self.logo_requested = uuid.clone();
+        self.logo = None;
+        self.logo_bitmap = None;
+        if url.is_empty() {
+            return;
+        }
+        let (tx, hwnd, allow) = (self.tx.clone(), self.hwnd.0 as isize, self.allow_fake_ip);
+        std::thread::spawn(move || {
+            let _ = tx.send(Done::Logo(uuid, favicon::fetch(&url, LOGO_PIXELS, allow)));
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn set_volume(&mut self, volume: i32) {
+        self.volume = volume.clamp(0, 100) as u8;
+        self.volume_pending = true;
+        unsafe {
+            SetTimer(self.hwnd, TIMER_VOLUME, 90, None);
+        }
+        self.invalidate();
+    }
+
+    fn flush_volume(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_VOLUME);
+        }
+        if self.volume_pending {
+            self.volume_pending = false;
+            self.player.set_volume(self.volume);
+            // Saved now as well: the status echo may never arrive if the window closes first.
+            if let Some(store) = &self.store {
+                let _ = store.set_volume(self.volume as u32);
+            }
+        }
+    }
+
+    fn play_selected(&mut self) {
+        if let Some(effect) = self.atlas.play_selected() {
+            self.run_effects(vec![effect]);
+        }
+    }
+
+    fn play_pause(&mut self) {
+        if self.status.running {
+            self.player_error.clear();
+            self.player.toggle();
+        } else {
+            self.play_selected();
+        }
+    }
+
+    fn stop(&mut self) {
+        self.atlas.stop_requested();
+        self.player_error.clear();
+        self.player.stop();
+    }
+
+    fn toggle_favorite(&mut self, station: Station) {
+        let Some(store) = &self.store else {
+            self.atlas.local_error = "Não foi possível atualizar o favorito".into();
+            return;
+        };
+        match store.toggle_favorite(&station) {
+            Ok(state) => {
+                self.atlas.apply_state(state);
+                if self.atlas.local_error == "Não foi possível atualizar o favorito" {
+                    self.atlas.local_error.clear();
+                }
+            }
+            Err(_) => self.atlas.local_error = "Não foi possível atualizar o favorito".into(),
+        }
+        self.sync_globe();
+    }
+
+    fn toggle_menu(&mut self) {
+        self.menu_open = !self.menu_open;
+        if self.menu_open {
+            self.menu_scroll = 0.0;
+            let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
+            std::thread::spawn(move || {
+                let _ = tx.send(Done::Outputs(player::outputs()));
+                unsafe {
+                    let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
+                }
+            });
+        }
+        self.invalidate();
+    }
+
+    /// Output id of a menu row: row 0 is the system default ("").
+    fn output_id(&self, index: usize) -> Option<String> {
+        match index {
+            0 => Some(String::new()),
+            i => self.outputs.get(i - 1).map(|o| o.id.clone()),
+        }
+    }
+
+    fn choose_output(&mut self, index: usize) {
+        let Some(id) = self.output_id(index) else { return };
+        match self.player.set_output(&id) {
+            Ok(()) => {
+                self.menu_open = false;
+                self.player_error.clear();
+                if let Some(store) = &self.store {
+                    let _ = store.set_output(&id);
+                }
+            }
+            Err(_) => self.player_error = "Não foi possível trocar a saída de áudio".into(),
+        }
+        self.invalidate();
+    }
+
+    /// Scrolls the output menu so `row` is visible.
+    fn reveal_output(&mut self, row: usize) {
+        let top = row as f32 * layout::OUTPUT_ROW;
+        let (_, list) = self.menu_layout();
+        let max = (self.menu_rows() as f32 * layout::OUTPUT_ROW - list.h).max(0.0);
+        self.menu_scroll = self.menu_scroll.min(top).max(top + layout::OUTPUT_ROW - list.h).clamp(0.0, max);
+    }
+
+    /// Identity of the row behind a list or menu hit.
+    fn hit_key(&self, hit: Hit) -> Option<String> {
+        match hit {
+            Hit::Row(i) | Hit::RowFavorite(i) => self.atlas.display().get(i).map(|s| s.uuid.clone()),
+            Hit::OutputRow(i) => self.output_id(i),
+            _ => None,
+        }
+    }
+
+    fn output_label(&self) -> String {
+        if self.status.output.is_empty() {
+            return "Padrão do sistema".into();
+        }
+        self.outputs
+            .iter()
+            .find(|o| o.id == self.status.output)
+            .map_or_else(|| self.status.output.clone(), |o| o.label.clone())
+    }
+
+    fn copy_track(&mut self) {
+        let text = self.track().1;
+        if text.is_empty() {
+            return;
+        }
+        unsafe {
+            if copy_to_clipboard(self.hwnd, &text).is_ok() {
+                self.copied = true;
+                SetTimer(self.hwnd, TIMER_COPIED, 1200, None);
+            }
+        }
+        self.invalidate();
+    }
+
+    // ---- list ----
+
+    /// Scrolls the selected row into view (ListView.Contain).
+    fn reveal_selection(&mut self) {
+        let count = self.atlas.display().len();
+        if let Some(index) = self.atlas.selected() {
+            let top = index as f32 * layout::ROW;
+            if top < self.scroll {
+                self.scroll = top;
+            } else if top + layout::ROW > self.scroll + self.layout.list.h {
+                self.scroll = top + layout::ROW - self.layout.list.h;
+            }
+        }
+        self.scroll = self.scroll.clamp(0.0, self.layout.max_scroll(count));
+    }
+
+    fn scrollbar(&self) -> Option<(Rect, Rect)> {
+        let l = &self.layout.list;
+        let content = self.atlas.display().len() as f32 * layout::ROW;
+        if content <= l.h {
+            return None;
+        }
+        let track = Rect::new(l.right() - layout::SCROLLBAR - 2.0, l.y + 2.0, layout::SCROLLBAR, l.h - 4.0);
+        let thumb_h = (track.h * l.h / content).max(24.0);
+        let thumb_y = track.y + (track.h - thumb_h) * (self.scroll / (content - l.h));
+        Some((track, Rect::new(track.x, thumb_y, track.w, thumb_h)))
+    }
+
+    // ---- hit testing ----
+
+    fn menu_rows(&self) -> usize {
+        1 + self.outputs.len()
+    }
+
+    /// The menu and its list; an extra line holds the empty-state text.
+    fn menu_layout(&self) -> (Rect, Rect) {
+        let empty = self.outputs_loaded && self.outputs.is_empty();
+        self.layout.output_menu(self.menu_rows() + empty as usize)
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Hit {
+        let l = &self.layout;
+        if self.menu_open && !self.help {
+            let (menu, list) = self.menu_layout();
+            if menu.contains(x, y) {
+                if list.contains(x, y) {
+                    let index = ((y - list.y + self.menu_scroll) / layout::OUTPUT_ROW) as usize;
+                    if index < self.menu_rows() {
+                        return Hit::OutputRow(index);
+                    }
+                }
+                return Hit::Menu;
+            }
+        }
+        for (rect, hit) in
+            [(l.search, Hit::Search), (l.random, Hit::Random), (l.help, Hit::Help), (l.close, Hit::Close)]
+        {
+            if rect.contains(x, y) {
+                return hit;
+            }
+        }
+        if l.header.contains(x, y) {
+            return Hit::Caption;
+        }
+        if self.help {
+            return Hit::HelpPane;
+        }
+        if l.zoom_in.contains(x, y) {
+            return Hit::ZoomIn;
+        }
+        if l.zoom_out.contains(x, y) {
+            return Hit::ZoomOut;
+        }
+        if l.globe.contains(x, y) {
+            return Hit::Globe;
+        }
+        for (i, tab) in l.tabs.iter().enumerate() {
+            if tab.contains(x, y) {
+                return Hit::Tab(i);
+            }
+        }
+        if l.list.contains(x, y) {
+            if let Some((track, _)) = self.scrollbar() {
+                if x >= track.x - 2.0 {
+                    return Hit::Scrollbar;
+                }
+            }
+            if let Some(row) = l.row_at(y, self.scroll, self.atlas.display().len()) {
+                let star = Rect::new(l.list.right() - layout::EDGE - layout::CONTROL, 0.0, layout::CONTROL, f32::MAX);
+                return if x >= star.x { Hit::RowFavorite(row) } else { Hit::Row(row) };
+            }
+            return Hit::None;
+        }
+        let text_x = self.player_text_x();
+        let track_w = self.fonts.measure(&self.track().0, &self.fonts.small).min(l.track.right() - text_x);
+        let playing_uuid = self.status.station.as_ref().map_or("", |s| s.uuid.as_str());
+        for (rect, hit, enabled) in [
+            (Rect { x: text_x, w: track_w, ..l.track }, Hit::Track, self.track_visible()),
+            (l.playing_favorite, Hit::PlayingFavorite, self.status.running && !playing_uuid.is_empty()),
+            (l.previous, Hit::Previous, true),
+            (l.play, Hit::PlayPause, true),
+            (l.next, Hit::Next, true),
+            (l.stop, Hit::Stop, true),
+            (l.mute, Hit::Mute, true),
+            (l.slider, Hit::Slider, true),
+            (l.output, Hit::Output, true),
+        ] {
+            if enabled && rect.contains(x, y) {
+                return hit;
+            }
+        }
+        Hit::None
+    }
+
+    fn tooltip_text(&self, hit: Hit) -> Option<String> {
+        let favorite = |uuid: &str| self.atlas.is_favorite(uuid);
+        Some(match hit {
+            Hit::Random => "Sintonizar ao acaso (R)".into(),
+            Hit::Help if self.help => "Ocultar controles (?)".into(),
+            Hit::Help => "Mostrar controles (?)".into(),
+            Hit::Close => "Fechar".into(),
+            Hit::ZoomIn => "Aproximar".into(),
+            Hit::ZoomOut => "Afastar".into(),
+            Hit::RowFavorite(i) => {
+                let uuid = self.atlas.display().get(i).map_or("", |s| s.uuid.as_str());
+                if favorite(uuid) { "Remover favorito" } else { "Adicionar favorito" }.into()
+            }
+            Hit::Track if self.copied => format!("Copiado: {}", self.track().1),
+            Hit::Track => format!("Copiar: {}", self.track().1),
+            Hit::PlayingFavorite => {
+                let uuid = self.status.station.as_ref().map_or("", |s| s.uuid.as_str());
+                if favorite(uuid) {
+                    "Remover a estação tocando dos favoritos"
+                } else {
+                    "Adicionar a estação tocando aos favoritos"
+                }
+                .into()
+            }
+            Hit::Previous => "Estação anterior".into(),
+            Hit::PlayPause if self.status.running && !self.status.error.is_empty() => "Tentar de novo".into(),
+            Hit::PlayPause if self.status.running && !self.status.paused && !self.status.stopped => "Pausar".into(),
+            Hit::PlayPause => "Tocar".into(),
+            Hit::Next => "Próxima estação".into(),
+            Hit::Stop => "Parar".into(),
+            Hit::Mute if self.status.muted => "Ativar som".into(),
+            Hit::Mute => "Silenciar (M)".into(),
+            Hit::Output if self.outputs_loaded || !self.status.output.is_empty() => {
+                format!("Saída de áudio: {}", self.output_label())
+            }
+            Hit::Output => "Escolher saída de áudio".into(),
+            _ => return None,
+        })
+    }
+
+    // ---- actions ----
+
+    fn activate(&mut self, hit: Hit) {
+        let now = Instant::now();
+        match hit {
+            Hit::Search => self.focus_search(),
+            Hit::Random => {
+                let effects = self.atlas.tune_random();
+                self.run_effects(effects);
+            }
+            Hit::Help => self.toggle_help(),
+            Hit::Close => self.dismiss(),
+            Hit::ZoomIn => {
+                self.globe.zoom_in(now);
+            }
+            Hit::ZoomOut => {
+                self.globe.zoom_out(now);
+            }
+            Hit::Tab(0) => {
+                let effects = self.atlas.show_world(true);
+                self.scroll = 0.0;
+                self.run_effects(effects);
+            }
+            Hit::Tab(i) => {
+                let effects = self.atlas.show_saved(if i == 1 { Mode::Favorites } else { Mode::Recent });
+                self.scroll = 0.0;
+                self.run_effects(effects);
+            }
+            Hit::Row(i) => {
+                self.atlas.set_selection(Some(i), false);
+                self.atlas.keyboard_selection = false;
+                self.focus_catcher();
+                self.play_selected();
+            }
+            Hit::RowFavorite(i) => {
+                if let Some(station) = self.atlas.display().get(i).cloned() {
+                    self.toggle_favorite(station);
+                }
+            }
+            Hit::Track => self.copy_track(),
+            Hit::PlayingFavorite => {
+                if let Some(station) = self.status.station.clone() {
+                    self.toggle_favorite(station);
+                }
+            }
+            Hit::Previous => {
+                self.player_error.clear();
+                self.player.previous();
+            }
+            Hit::PlayPause => self.play_pause(),
+            Hit::Next => {
+                self.player_error.clear();
+                self.player.next();
+            }
+            Hit::Stop => self.stop(),
+            Hit::Mute => self.player.toggle_mute(),
+            Hit::Output => self.toggle_menu(),
+            Hit::OutputRow(i) => self.choose_output(i),
+            _ => {}
+        }
+        self.invalidate();
+    }
+
+    fn toggle_help(&mut self) {
+        self.help = !self.help;
+        self.help_scroll = 0.0;
+        self.menu_open = false;
+        if self.help {
+            self.globe.hidden();
+        }
+        self.invalidate();
+    }
+
+    /// Escape or the close button. Until the taskbar widget exists (F5) closing quits.
+    fn dismiss(&mut self) {
+        unsafe {
+            let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn focus_search(&mut self) {
+        self.focus = Some(Hit::Search);
+        self.deferred.push(Deferred::Focus(self.edit));
+        unsafe {
+            SendMessageW(self.edit, EM_SETSEL, WPARAM(0), LPARAM(-1));
+        }
+        self.invalidate();
+    }
+
+    fn focus_catcher(&mut self) {
+        self.focus = None;
+        self.focus_visible = false;
+        self.deferred.push(Deferred::Focus(self.hwnd));
+        self.invalidate();
+    }
+
+    fn move_focus(&mut self, back: bool) {
+        let current = self.focus.unwrap_or(Hit::None);
+        let mut index = FOCUS_ORDER.iter().position(|&h| h == current).unwrap_or(9);
+        loop {
+            index = (index + if back { FOCUS_ORDER.len() - 1 } else { 1 }) % FOCUS_ORDER.len();
+            let hit = FOCUS_ORDER[index];
+            let skip = (self.help && !matches!(hit, Hit::Search | Hit::Random | Hit::Help | Hit::Close))
+                || (hit == Hit::PlayingFavorite
+                    && !(self.status.running && self.status.station.as_ref().is_some_and(|s| !s.uuid.is_empty())));
+            if !skip {
+                break;
+            }
+        }
+        match FOCUS_ORDER[index] {
+            Hit::Search => self.focus_search(),
+            Hit::None => self.focus_catcher(),
+            hit => {
+                self.focus = Some(hit);
+                self.deferred.push(Deferred::Focus(self.hwnd));
+            }
+        }
+        self.focus_visible = true;
+        self.invalidate();
+    }
+
+    fn change_volume(&mut self, step: i32) {
+        self.set_volume(self.volume as i32 + step);
+    }
+
+    /// Keys for the main window (RadioAtlas.qml:1514-1580). Returns true when handled.
+    fn key(&mut self, vk: VIRTUAL_KEY) -> bool {
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        if self.menu_open {
+            match vk {
+                VK_ESCAPE => {
+                    self.menu_open = false;
+                    self.focus_catcher();
+                    return true;
+                }
+                VK_UP | VK_DOWN => {
+                    let rows = self.menu_rows();
+                    let current = match self.focus {
+                        Some(Hit::OutputRow(i)) => i as isize,
+                        _ => -1,
+                    };
+                    let next = (current + if vk == VK_UP { -1 } else { 1 }).rem_euclid(rows as isize) as usize;
+                    self.focus = Some(Hit::OutputRow(next));
+                    self.focus_visible = true;
+                    self.reveal_output(next);
+                    self.invalidate();
+                    return true;
+                }
+                VK_RETURN | VK_SPACE => {
+                    if let Some(Hit::OutputRow(i)) = self.focus {
+                        self.choose_output(i);
+                        self.focus = Some(Hit::Output);
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if vk == VK_TAB {
+            self.move_focus(shift);
+            return true;
+        }
+        if self.help {
+            if vk == VK_ESCAPE {
+                self.toggle_help();
+                return true;
+            }
+            if let Some(hit @ (Hit::Random | Hit::Help | Hit::Close)) = self.focus {
+                if vk == VK_RETURN || vk == VK_SPACE {
+                    self.activate(hit);
+                }
+            }
+            return true;
+        }
+        // A focused control takes Enter/Space (and arrows, for the slider).
+        if let Some(hit) = self.focus.filter(|h| !matches!(h, Hit::OutputRow(_))) {
+            match vk {
+                VK_RETURN | VK_SPACE => {
+                    self.activate(hit);
+                    return true;
+                }
+                VK_LEFT | VK_DOWN if hit == Hit::Slider => {
+                    self.change_volume(-1);
+                    return true;
+                }
+                VK_RIGHT | VK_UP if hit == Hit::Slider => {
+                    self.change_volume(1);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        match vk {
+            VK_ESCAPE => self.dismiss(),
+            VK_UP | VK_DOWN => {
+                self.focus = None;
+                self.atlas.move_selection(if vk == VK_UP { -1 } else { 1 });
+                self.reveal_selection();
+                self.sync_marks();
+            }
+            VK_RETURN => self.play_selected(),
+            VK_SPACE => self.play_pause(),
+            _ => return false,
+        }
+        self.invalidate();
+        true
+    }
+
+    fn char(&mut self, c: char) {
+        if self.help {
+            if c == '?' {
+                self.toggle_help();
+            }
+            return;
+        }
+        match c {
+            '?' => self.toggle_help(),
+            '/' => self.focus_search(),
+            'r' | 'R' => {
+                let effects = self.atlas.tune_random();
+                self.run_effects(effects);
+            }
+            '+' | '=' => self.change_volume(5),
+            '-' => self.change_volume(-5),
+            'm' | 'M' => self.player.toggle_mute(),
+            'f' | 'F' => {
+                if let Some(station) = self.atlas.selected_station().cloned() {
+                    self.toggle_favorite(station);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Keys typed in the search box (RadioAtlas.qml:1514-1530 and SearchField.qml).
+    fn edit_key(&mut self, vk: VIRTUAL_KEY) -> bool {
+        match vk {
+            VK_ESCAPE => {
+                if self.edit_text().is_empty() {
+                    self.focus_catcher();
+                } else {
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, TIMER_SEARCH);
+                    }
+                    // Whitespace-only text never reached the search state, so clear the field here.
+                    self.deferred.push(Deferred::EditText(String::new()));
+                    let effects = self.atlas.show_world(true);
+                    self.scroll = 0.0;
+                    self.run_effects(effects);
+                }
+                true
+            }
+            VK_RETURN => {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_SEARCH);
+                }
+                let text = self.edit_text();
+                let effects = self.atlas.search(&text);
+                self.scroll = 0.0;
+                self.run_effects(effects);
+                true
+            }
+            VK_TAB => {
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                self.move_focus(shift);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn edit_text(&self) -> String {
+        unsafe {
+            let mut buffer = [0u16; 160];
+            let n = GetWindowTextW(self.edit, &mut buffer);
+            String::from_utf16_lossy(&buffer[..n.max(0) as usize])
+        }
+    }
+
+    fn edit_changed(&mut self) {
+        if SUPPRESS.get() {
+            return;
+        }
+        let text = self.edit_text();
+        let (ok, effects) = self.atlas.preview_search(&text);
+        self.scroll = 0.0;
+        self.run_effects(effects);
+        unsafe {
+            if ok {
+                SetTimer(self.hwnd, TIMER_SEARCH, 300, None);
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_SEARCH);
+            }
+        }
+    }
+
+    // ---- mouse ----
+
+    fn globe_point(&self, x: f32, y: f32) -> (f64, f64) {
+        ((x - self.layout.globe.x) as f64, (y - self.layout.globe.y) as f64)
+    }
+
+    fn globe_events(&mut self, events: Vec<Event>) {
+        for event in events {
+            match event {
+                Event::StationActivated(station) => {
+                    let effects = self.atlas.activate_map_station(&station.uuid);
+                    self.run_effects(effects);
+                }
+                Event::CountryActivated { code, name } => {
+                    let effects = self.atlas.browse_country(&code, &name);
+                    self.scroll = 0.0;
+                    self.run_effects(effects);
+                    self.focus_catcher();
+                }
+                Event::InteractionStarted => {
+                    self.atlas.keyboard_selection = false;
+                    self.focus_catcher();
+                }
+                Event::PointerMoved => self.atlas.keyboard_selection = false,
+            }
+        }
+        self.invalidate();
+    }
+
+    fn slider_volume(&self, x: f32) -> i32 {
+        let s = self.layout.slider;
+        let span = (s.w - layout::KNOB).max(1.0);
+        (((x - s.x - layout::KNOB / 2.0) / span) * 100.0).round() as i32
+    }
+
+    fn mouse_move(&mut self, x: f32, y: f32) {
+        let moved = (x, y) != self.mouse;
+        self.mouse = (x, y);
+        let now = Instant::now();
+        match self.drag {
+            Drag::Globe => {
+                let (gx, gy) = self.globe_point(x, y);
+                let events = self.globe.pointer_move(gx, gy, now);
+                self.globe_events(events);
+                return;
+            }
+            Drag::Slider => {
+                self.set_volume(self.slider_volume(x));
+                return;
+            }
+            Drag::Scroll { grab } => {
+                if let Some((track, thumb)) = self.scrollbar() {
+                    let count = self.atlas.display().len();
+                    let ratio = (y - grab - track.y) / (track.h - thumb.h).max(1.0);
+                    self.scroll = (ratio * self.layout.max_scroll(count)).clamp(0.0, self.layout.max_scroll(count));
+                    self.invalidate();
+                }
+                return;
+            }
+            _ => {}
+        }
+        let hit = self.hit(x, y);
+        if hit == Hit::Globe {
+            let (gx, gy) = self.globe_point(x, y);
+            let events = self.globe.pointer_move(gx, gy, now);
+            self.globe_events(events);
+        } else if self.hover == Hit::Globe {
+            self.globe.pointer_leave();
+        }
+        // Hovering a row selects it once the pointer really moved (RadioAtlas.qml:1959-1978).
+        if let Hit::Row(i) = hit {
+            if moved && (self.atlas.selected() != Some(i) || self.atlas.keyboard_selection) {
+                self.atlas.set_selection(Some(i), false);
+                self.atlas.keyboard_selection = false;
+                self.sync_marks();
+            }
+        }
+        if hit != self.hover {
+            self.hover = hit;
+            self.tooltip = false;
+            unsafe {
+                if self.tooltip_text(hit).is_some() {
+                    SetTimer(self.hwnd, TIMER_TOOLTIP, TOOLTIP_DELAY, None);
+                } else {
+                    let _ = KillTimer(self.hwnd, TIMER_TOOLTIP);
+                }
+            }
+            self.invalidate();
+        }
+    }
+
+    fn button_down(&mut self, x: f32, y: f32) {
+        self.tooltip = false;
+        let hit = self.hit(x, y);
+        if self.menu_open && !matches!(hit, Hit::Menu | Hit::OutputRow(_) | Hit::Output) {
+            // A click outside the menu only closes it.
+            self.menu_open = false;
+            self.invalidate();
+            return;
+        }
+        if hit != Hit::Search {
+            self.focus_catcher();
+        }
+        unsafe {
+            SetCapture(self.hwnd);
+        }
+        match hit {
+            Hit::Globe => {
+                let (gx, gy) = self.globe_point(x, y);
+                let events = self.globe.pointer_down(gx, gy);
+                self.globe_events(events);
+                self.drag = Drag::Globe;
+            }
+            Hit::Slider => {
+                self.drag = Drag::Slider;
+                self.set_volume(self.slider_volume(x));
+            }
+            Hit::Scrollbar => {
+                if let Some((_, thumb)) = self.scrollbar() {
+                    let grab = if thumb.contains(x, y) { y - thumb.y } else { thumb.h / 2.0 };
+                    self.drag = Drag::Scroll { grab };
+                    self.mouse_move(x, y);
+                }
+            }
+            Hit::None | Hit::Caption | Hit::Menu | Hit::HelpPane => self.drag = Drag::None,
+            hit => {
+                self.press_key = self.hit_key(hit);
+                self.drag = Drag::Press(hit);
+            }
+        }
+        self.invalidate();
+    }
+
+    fn button_up(&mut self, x: f32, y: f32) {
+        let drag = std::mem::replace(&mut self.drag, Drag::None);
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        match drag {
+            Drag::Globe => {
+                let (gx, gy) = self.globe_point(x, y);
+                let events = self.globe.pointer_up(gx, gy, Instant::now());
+                self.globe_events(events);
+            }
+            Drag::Slider => self.flush_volume(),
+            Drag::Press(hit) if self.hit(x, y) == hit && self.hit_key(hit) == self.press_key => self.activate(hit),
+            _ => {}
+        }
+        self.invalidate();
+    }
+
+    fn wheel(&mut self, x: f32, y: f32, delta: f64) {
+        let hit = self.hit(x, y);
+        match hit {
+            Hit::Globe => {
+                let events = self.globe.wheel(delta);
+                self.globe_events(events);
+            }
+            Hit::Menu | Hit::OutputRow(_) => {
+                let (_, list) = self.menu_layout();
+                let max = (self.menu_rows() as f32 * layout::OUTPUT_ROW - list.h).max(0.0);
+                self.menu_scroll = (self.menu_scroll - delta as f32 / 120.0 * 48.0).clamp(0.0, max);
+            }
+            Hit::HelpPane => self.help_scroll = (self.help_scroll - delta as f32 / 120.0 * 48.0).max(0.0),
+            _ if self.layout.list.contains(x, y) => {
+                let max = self.layout.max_scroll(self.atlas.display().len());
+                self.scroll = (self.scroll - delta as f32 / 120.0 * 3.0 * 32.0).clamp(0.0, max);
+                self.mouse = (-1.0, -1.0);
+            }
+            _ => return,
+        }
+        self.invalidate();
+    }
+
+    fn cursor(&self) -> PCWSTR {
+        match self.hover {
+            Hit::Globe => match self.globe.cursor() {
+                Cursor::Open => IDC_ARROW,
+                Cursor::Pointing => IDC_HAND,
+                Cursor::Closed => IDC_SIZEALL,
+            },
+            Hit::None | Hit::Caption | Hit::Menu | Hit::HelpPane | Hit::Scrollbar => IDC_ARROW,
+            Hit::ZoomIn if !self.globe.can_zoom_in() => IDC_ARROW,
+            Hit::ZoomOut if !self.globe.can_zoom_out() => IDC_ARROW,
+            _ => IDC_HAND,
+        }
+    }
+
+    // ---- painting ----
+
+    fn render(&mut self) -> Result<()> {
+        unsafe {
+            if self.target.is_none() {
+                let mut rect = RECT::default();
+                GetClientRect(self.hwnd, &mut rect)?;
+                let target = self.factory.CreateHwndRenderTarget(
+                    &target_properties(self.dpi),
+                    &D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                        hwnd: self.hwnd,
+                        pixelSize: D2D_SIZE_U { width: rect.right as u32, height: rect.bottom as u32 },
+                        presentOptions: if self.immediate {
+                            D2D1_PRESENT_OPTIONS_IMMEDIATELY
+                        } else {
+                            D2D1_PRESENT_OPTIONS_NONE
+                        },
+                    },
+                )?;
+                self.brush = Some(target.CreateSolidColorBrush(&color(0, 1.0), None)?);
+                self.target = Some(target);
+            }
+            let target: ID2D1RenderTarget = self.target.as_ref().expect("created above").cast()?;
+            target.BeginDraw();
+            let painted = self.paint(&target);
+            let ended = target.EndDraw(None, None);
+            if ended.as_ref().is_err_and(|e| e.code() == D2DERR_RECREATE_TARGET) {
+                self.target = None;
+                self.brush = None;
+                self.logo_bitmap = None;
+                self.painter.reset();
+                // WM_PAINT validated before calling; ask for a frame on the new target.
+                self.invalidate();
+                return Ok(());
+            }
+            painted.and(ended)
+        }
+    }
+
+    fn paint(&mut self, target: &ID2D1RenderTarget) -> Result<()> {
+        let brush = self.brush.clone().expect("created with the target");
+        let t = self.theme;
+        let fonts = self.fonts.clone();
+        let c = Canvas { target, brush: &brush, fonts: &fonts };
+        unsafe { target.Clear(Some(&color(t.background, 1.0))) };
+        self.paint_header(&c);
+        if self.help {
+            self.paint_help(&c);
+        } else {
+            self.paint_map(&c, target)?;
+            self.paint_sidebar(&c, target)?;
+            if self.menu_open {
+                self.paint_menu(&c);
+            }
+        }
+        self.paint_focus(&c);
+        self.paint_tooltip(&c);
+        Ok(())
+    }
+
+    fn hot(&self, hit: Hit) -> bool {
+        self.hover == hit || matches!(self.drag, Drag::Press(h) if h == hit)
+    }
+
+    fn button(&self, c: &Canvas, r: Rect, hit: Hit, glyph: char, rgb: u32, enabled: bool) {
+        let t = &self.theme;
+        if enabled && self.hot(hit) {
+            c.round(r, 4.0, t.hover_fill(), 1.0);
+        }
+        c.icon(r, glyph, &c.fonts.icon, rgb, if enabled { 1.0 } else { 0.4 });
+    }
+
+    fn paint_header(&self, c: &Canvas) {
+        let (l, t) = (&self.layout, &self.theme);
+        c.text(l.title, "RADIO ATLAS", &c.fonts.heading, t.foreground, 1.0, Align::Left);
+        let focused = self.focus == Some(Hit::Search);
+        c.round(l.search, 4.0, t.control_fill(), 1.0);
+        let (border, alpha) = if focused {
+            (t.accent, 1.0)
+        } else if self.hot(Hit::Search) {
+            (t.foreground, 0.3)
+        } else {
+            (t.foreground, 0.12)
+        };
+        c.outline(l.search, 4.0, border, alpha, 1.0);
+        self.button(c, l.random, Hit::Random, glyph::SHUFFLE, t.foreground, true);
+        if self.hot(Hit::Help) || self.help {
+            c.round(l.help, 4.0, if self.help { t.selected_fill() } else { t.hover_fill() }, 1.0);
+        }
+        c.text(l.help, "?", &c.fonts.body_bold, t.foreground, 1.0, Align::Centre);
+        self.button(c, l.close, Hit::Close, glyph::CLOSE, t.foreground, true);
+        c.fill(Rect::new(0.0, l.header.bottom() - 1.0, l.width, 1.0), t.foreground, 0.12);
+    }
+
+    fn paint_map(&mut self, c: &Canvas, target: &ID2D1RenderTarget) -> Result<()> {
+        let t = self.theme;
+        let l = self.layout.clone();
+        c.fill(l.map, t.map_background(), 1.0);
+        c.push_clip(l.globe);
+        unsafe {
+            target.SetTransform(&Matrix3x2::translation(l.globe.x, l.globe.y));
+        }
+        let painted = self.painter.paint(target, &mut self.globe, &t.globe());
+        unsafe {
+            target.SetTransform(&Matrix3x2::identity());
+        }
+        c.pop_clip();
+        painted?;
+
+        // Zoom controls: two 34 px buttons and a divider (RadioAtlas.qml:1734-1821).
+        let zoom = Rect::new(l.zoom_in.x, l.zoom_in.y, l.zoom_in.w, l.zoom_out.bottom() - l.zoom_in.y);
+        c.round(zoom, 4.0, t.background, 0.92);
+        c.outline(zoom, 4.0, t.foreground, 0.12, 1.0);
+        c.fill(Rect::new(zoom.x + 6.0, l.zoom_in.bottom(), zoom.w - 12.0, 1.0), t.foreground, 0.12);
+        let (can_in, can_out) = (self.globe.can_zoom_in(), self.globe.can_zoom_out());
+        self.button(c, l.zoom_in, Hit::ZoomIn, glyph::ADD, t.foreground, can_in);
+        self.button(c, l.zoom_out, Hit::ZoomOut, glyph::REMOVE, t.foreground, can_out);
+
+        let error = self.atlas.error();
+        let (hint, rgb, alpha) = if !error.is_empty() {
+            (error.to_owned(), t.urgent, 1.0)
+        } else if !self.atlas.active_country().1.is_empty() {
+            (format!("{} · clique em outro país para navegar", self.atlas.active_country().1), t.foreground, 0.56)
+        } else {
+            ("Arraste ou gire · roda para zoom · clique num sinal ou país".into(), t.foreground, 0.56)
+        };
+        c.text(l.hint, &hint, &c.fonts.caption, rgb, alpha, Align::Left);
+        c.text(l.count, &self.signal_text(), &c.fonts.caption, t.foreground, 0.56, Align::Right);
+        c.fill(Rect::new(l.sidebar.x - 1.0, l.body.y, 1.0, l.body.h), t.foreground, 0.12);
+        Ok(())
+    }
+
+    fn paint_sidebar(&mut self, c: &Canvas, target: &ID2D1RenderTarget) -> Result<()> {
+        let t = self.theme;
+        let l = self.layout.clone();
+        // Tabs with the 2 px marker under the active one (World also covers country/search/random).
+        let active = match self.atlas.mode() {
+            Mode::Favorites => 1,
+            Mode::Recent => 2,
+            _ => 0,
+        };
+        for (i, label) in ["Mundo", "Favoritos", "Recentes"].iter().enumerate() {
+            let r = l.tabs[i];
+            if self.hot(Hit::Tab(i)) {
+                c.round(r.inset(2.0, layout::EDGE), 4.0, t.hover_fill(), 1.0);
+            }
+            let alpha = if i == active { 1.0 } else { 0.72 };
+            c.text(r, label, &c.fonts.caption, t.foreground, alpha, Align::Centre);
+        }
+        let marker = l.tabs[active];
+        c.fill(Rect::new(marker.x, l.tabs_bar.bottom() - 2.0, marker.w, 2.0), t.accent, 1.0);
+        c.fill(Rect::new(l.sidebar.x, l.tabs_bar.bottom() - 1.0, l.sidebar.w, 1.0), t.foreground, 0.12);
+
+        // Station list, only the visible rows.
+        let rows = self.atlas.display();
+        let playing = self.status.station.as_ref().filter(|_| self.status.running).map_or("", |s| s.uuid.as_str());
+        c.push_clip(l.list);
+        if rows.is_empty() {
+            let (text, format) = if self.atlas.fetching() && self.atlas.error().is_empty() {
+                ("CARREGANDO ESTAÇÕES".to_owned(), &c.fonts.caption)
+            } else {
+                (self.atlas.empty_text(), &c.fonts.body)
+            };
+            let rgb = if self.atlas.error().is_empty() { t.foreground } else { t.urgent };
+            c.text(l.list.inset(layout::EDGE * 2.0, 0.0), &text, format, rgb, 0.56, Align::Centre);
+        }
+        let first = (self.scroll / layout::ROW) as usize;
+        let last = (((self.scroll + l.list.h) / layout::ROW).ceil() as usize).min(rows.len());
+        for (i, station) in rows.iter().enumerate().take(last).skip(first) {
+            let r = Rect::new(l.list.x, l.list.y + i as f32 * layout::ROW - self.scroll, l.list.w, layout::ROW);
+            let is_playing = !playing.is_empty() && station.uuid == playing;
+            let keyboard = self.atlas.selected() == Some(i) && self.atlas.keyboard_selection;
+            let hovered = matches!(self.hover, Hit::Row(h) | Hit::RowFavorite(h) if h == i);
+            if is_playing {
+                c.fill(r, t.selected_fill(), 1.0);
+            } else if hovered {
+                c.fill(r, t.hover_fill(), 1.0);
+            }
+            if is_playing || keyboard {
+                c.fill(Rect::new(r.x, r.y, 2.0, r.h), t.accent, 1.0);
+            }
+            if keyboard && !is_playing && !hovered {
+                c.outline(r, 0.0, t.accent, 1.0, 1.0);
+            }
+            c.fill(Rect::new(r.x, r.bottom() - 1.0, r.w, 1.0), t.foreground, 0.12);
+            let star = Rect::new(
+                r.right() - layout::EDGE - layout::CONTROL,
+                r.y + (r.h - layout::CONTROL) / 2.0,
+                layout::CONTROL,
+                layout::CONTROL,
+            );
+            let text_w = star.x - layout::XS - (r.x + layout::EDGE);
+            let name_format = if is_playing { &c.fonts.body_bold } else { &c.fonts.body };
+            c.text(
+                Rect::new(r.x + layout::EDGE, r.y + 10.0, text_w, 18.0),
+                &station.name,
+                name_format,
+                t.foreground,
+                1.0,
+                Align::Left,
+            );
+            let details = model::station_details(station, Some(2));
+            c.text(
+                Rect::new(r.x + layout::EDGE, r.bottom() - 9.0 - 16.0, text_w, 16.0),
+                &details,
+                &c.fonts.caption,
+                t.foreground,
+                0.56,
+                Align::Left,
+            );
+            let favorite = self.atlas.is_favorite(&station.uuid);
+            if self.hot(Hit::RowFavorite(i)) {
+                c.round(star, 4.0, t.hover_fill(), 1.0);
+            }
+            let (glyph, rgb, alpha) =
+                if favorite { (glyph::STAR_FILLED, t.favorite, 1.0) } else { (glyph::STAR, t.foreground, 0.72) };
+            c.icon(star, glyph, &c.fonts.icon_small, rgb, alpha);
+        }
+        if let Some((_, thumb)) = self.scrollbar() {
+            let hot = self.hover == Hit::Scrollbar || matches!(self.drag, Drag::Scroll { .. });
+            c.round(thumb, 3.0, t.foreground, if hot { 0.45 } else { 0.25 });
+        }
+        c.pop_clip();
+
+        self.paint_player(c, target)
+    }
+
+    fn logo_shown(&self) -> bool {
+        self.status.running && !self.status.stopped && self.logo.is_some()
+    }
+
+    /// Left edge of the player's text: after the logo, or in its place when there is none.
+    fn player_text_x(&self) -> f32 {
+        if self.logo_shown() {
+            self.layout.now_playing.x
+        } else {
+            self.layout.logo.x
+        }
+    }
+
+    fn paint_player(&mut self, c: &Canvas, target: &ID2D1RenderTarget) -> Result<()> {
+        let t = self.theme;
+        let l = self.layout.clone();
+        c.fill(l.player, t.foreground, 0.04);
+        c.fill(Rect::new(l.player.x, l.player.y, l.player.w, 1.0), t.foreground, 0.2);
+        if self.logo_shown() {
+            self.paint_logo(target, l.logo)?;
+        }
+        let s = &self.status;
+        let station = s.station.as_ref().filter(|_| s.running);
+        let name_x = self.player_text_x();
+        let name_rect = Rect::new(name_x, l.now_playing.y, l.now_playing.right() - name_x, l.now_playing.h);
+        let name = match station {
+            Some(station) if station.name.is_empty() => "Estação desconhecida",
+            Some(station) => station.name.as_str(),
+            None => "Nada tocando",
+        };
+        c.text(name_rect, name, &c.fonts.body_bold, t.foreground, 1.0, Align::Left);
+        if self.track_visible() {
+            let track = Rect { x: name_x, w: l.track.right() - name_x, ..l.track };
+            c.text(track, &self.track().0, &c.fonts.small, t.foreground, 1.0, Align::Left);
+        }
+        let (status, urgent) = if !self.player_error.is_empty() {
+            (self.player_error.clone(), true)
+        } else if s.running && !s.error.is_empty() {
+            (format!("{}. Toque para tentar de novo, ou Próxima.", s.error), true)
+        } else if !s.running {
+            ("Escolha um sinal para começar".into(), false)
+        } else {
+            let state = if s.stopped {
+                "Parado"
+            } else if s.paused {
+                "Pausado"
+            } else {
+                "Ao vivo"
+            };
+            let queue = if s.count > 1 { format!(" · {} estações na fila", s.count) } else { String::new() };
+            (format!("{state}{queue}"), false)
+        };
+        let status_rect = Rect { x: name_x, w: l.status.right() - name_x, ..l.status };
+        let (rgb, alpha) = if urgent { (t.urgent, 1.0) } else { (t.foreground, 0.56) };
+        c.text(status_rect, &status, &c.fonts.caption, rgb, alpha, Align::Left);
+        if let Some(station) = station.filter(|s| !s.uuid.is_empty()) {
+            let favorite = self.atlas.is_favorite(&station.uuid);
+            let (glyph, rgb) = if favorite { (glyph::STAR_FILLED, t.favorite) } else { (glyph::STAR, t.foreground) };
+            self.button(c, l.playing_favorite, Hit::PlayingFavorite, glyph, rgb, true);
+        }
+        let playing = s.running && !s.paused && !s.stopped && s.error.is_empty();
+        self.button(c, l.previous, Hit::Previous, glyph::PREVIOUS, t.foreground, true);
+        self.button(c, l.play, Hit::PlayPause, if playing { glyph::PAUSE } else { glyph::PLAY }, t.foreground, true);
+        self.button(c, l.next, Hit::Next, glyph::NEXT, t.foreground, true);
+        self.button(c, l.stop, Hit::Stop, glyph::STOP, t.foreground, true);
+        self.button(c, l.mute, Hit::Mute, if s.muted { glyph::MUTE } else { glyph::VOLUME }, t.foreground, true);
+        self.button(c, l.output, Hit::Output, glyph::SPEAKERS, t.foreground, true);
+
+        // Volume slider; the value floats above the knob while it is hot.
+        let sl = l.slider;
+        let (cx, cy) = (sl.x + layout::KNOB / 2.0 + (sl.w - layout::KNOB) * self.volume as f32 / 100.0, sl.centre().1);
+        c.round(Rect::new(sl.x + layout::KNOB / 2.0, cy - 2.0, sl.w - layout::KNOB, 4.0), 2.0, t.foreground, 0.2);
+        let level = if s.muted { 0.35 } else { 1.0 };
+        c.round(
+            Rect::new(sl.x + layout::KNOB / 2.0, cy - 2.0, cx - sl.x - layout::KNOB / 2.0, 4.0),
+            2.0,
+            t.accent,
+            level,
+        );
+        c.circle(cx, cy, layout::KNOB / 2.0, t.foreground, 1.0);
+        if self.hot(Hit::Slider) || self.hot(Hit::Mute) || self.drag == Drag::Slider {
+            let label = Rect::new(cx - 22.0, sl.y - 20.0, 44.0, 18.0);
+            c.round(label, 4.0, mix(t.background, t.foreground, 0.12), 1.0);
+            c.text(label, &format!("{}%", self.volume), &c.fonts.caption, t.foreground, 1.0, Align::Centre);
+        }
+        Ok(())
+    }
+
+    fn paint_logo(&mut self, target: &ID2D1RenderTarget, r: Rect) -> Result<()> {
+        let Some((_, logo)) = &self.logo else { return Ok(()) };
+        unsafe {
+            if self.logo_bitmap.is_none() {
+                self.logo_bitmap = Some(target.CreateBitmap(
+                    D2D_SIZE_U { width: logo.width, height: logo.height },
+                    Some(logo.pixels.as_ptr().cast()),
+                    logo.width * 4,
+                    &D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    },
+                )?);
+            }
+            let scale = r.w / logo.width.max(logo.height) as f32;
+            let (w, h) = (logo.width as f32 * scale, logo.height as f32 * scale);
+            let dest = Rect::new(r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0, w, h);
+            target.DrawBitmap(
+                self.logo_bitmap.as_ref().expect("created above"),
+                Some(&d2d(dest)),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        Ok(())
+    }
+
+    fn paint_menu(&self, c: &Canvas) {
+        let t = &self.theme;
+        let (menu, list) = self.menu_layout();
+        c.round(menu, 6.0, mix(t.background, t.foreground, 0.04), 1.0);
+        c.outline(menu, 6.0, t.foreground, 0.12, 1.0);
+        let title = Rect::new(list.x, menu.y + layout::MD, list.w, layout::CAPTION);
+        c.text(title, "SAÍDA DE ÁUDIO", &c.fonts.caption_bold, t.foreground, 0.56, Align::Left);
+        c.push_clip(list);
+        let labels = std::iter::once("Padrão do sistema").chain(self.outputs.iter().map(|o| o.label.as_str()));
+        for (i, label) in labels.enumerate() {
+            let r = Rect::new(
+                list.x,
+                list.y + i as f32 * layout::OUTPUT_ROW - self.menu_scroll,
+                list.w,
+                layout::OUTPUT_ROW,
+            );
+            let id = if i == 0 { "" } else { self.outputs[i - 1].id.as_str() };
+            let selected = id == self.status.output;
+            if selected {
+                c.round(r, 4.0, t.selected_fill(), 1.0);
+            } else if self.hot(Hit::OutputRow(i)) {
+                c.round(r, 4.0, t.hover_fill(), 1.0);
+            }
+            if self.focus == Some(Hit::OutputRow(i)) {
+                c.outline(r, 4.0, t.accent, 1.0, 1.0);
+            }
+            c.text(r.inset(layout::MD, 0.0), label, &c.fonts.body, t.foreground, 1.0, Align::Left);
+        }
+        c.pop_clip();
+        if self.outputs_loaded && self.outputs.is_empty() {
+            let text = if self.outputs_error.is_empty() {
+                "Nenhuma outra saída de áudio encontrada"
+            } else {
+                &self.outputs_error
+            };
+            let r = Rect::new(list.x, list.y + layout::OUTPUT_ROW, list.w, layout::OUTPUT_ROW);
+            c.text(r.inset(layout::MD, 0.0), text, &c.fonts.caption, t.foreground, 0.56, Align::Left);
+        }
+    }
+
+    fn paint_help(&mut self, c: &Canvas) {
+        let t = self.theme;
+        let body = self.layout.body;
+        const KEYBOARD: [(&str, &str); 10] = [
+            ("/", "Buscar"),
+            ("↑ / ↓", "Selecionar estação"),
+            ("ENTER", "Tocar a estação selecionada"),
+            ("ESPAÇO", "Tocar ou pausar"),
+            ("R", "Sintonizar ao acaso"),
+            ("F", "Favoritar a estação selecionada"),
+            ("M", "Silenciar ou ativar o som"),
+            ("+ / -", "Mudar o volume"),
+            ("ESC", "Voltar, limpar ou fechar"),
+            ("?", "Mostrar ou ocultar controles"),
+        ];
+        const MOUSE: [(&str, &str); 9] = [
+            ("ARRASTAR / GIRAR", "Girar o globo"),
+            ("RODA NO GLOBO", "Zoom"),
+            ("CLIQUE NUM SINAL", "Tocar a estação"),
+            ("CLIQUE NUM PAÍS", "Ver as estações do país"),
+            ("BARRA: ESQUERDO", "Abrir ou fechar"),
+            ("BARRA: MEIO", "Sintonizar ao acaso"),
+            ("BARRA: DIREITO", "Parar ou retomar"),
+            ("RODA NA BARRA", "Mudar o volume"),
+            ("ALTO-FALANTE", "Escolher a saída de áudio"),
+        ];
+        let pad = 24.0;
+        let width = (body.w - pad * 2.0).min(920.0);
+        let two = width >= 640.0;
+        let section_h = |rows: usize| 36.0 + rows as f32 * 38.0;
+        let grid_h = if two {
+            section_h(KEYBOARD.len().max(MOUSE.len()))
+        } else {
+            section_h(KEYBOARD.len()) + 24.0 + section_h(MOUSE.len())
+        };
+        let content_h = 28.0 + 24.0 + grid_h;
+        let max_scroll = (content_h + pad * 2.0 - body.h).max(0.0);
+        self.help_scroll = self.help_scroll.min(max_scroll);
+        let x = body.x + (body.w - width) / 2.0;
+        let y = body.y + pad.max((body.h - content_h) / 2.0) - self.help_scroll;
+        c.push_clip(body);
+        c.text(Rect::new(x, y, width, 28.0), "CONTROLES", &c.fonts.heading, t.foreground, 1.0, Align::Left);
+        let column_w = if two { (width - 72.0) / 2.0 } else { width };
+        let section = |sx: f32, sy: f32, title: &str, rows: &[(&str, &str)]| {
+            c.text(Rect::new(sx, sy, column_w, 36.0), title, &c.fonts.caption_bold, t.foreground, 0.56, Align::Left);
+            for (i, (input, action)) in rows.iter().enumerate() {
+                let ry = sy + 36.0 + i as f32 * 38.0;
+                c.text(Rect::new(sx, ry, 124.0, 38.0), input, &c.fonts.caption_bold, t.accent, 1.0, Align::Left);
+                c.text(
+                    Rect::new(sx + 132.0, ry, column_w - 132.0, 38.0),
+                    action,
+                    &c.fonts.body,
+                    t.foreground,
+                    1.0,
+                    Align::Left,
+                );
+                c.fill(Rect::new(sx, ry + 37.0, column_w, 1.0), t.foreground, 0.12);
+            }
+        };
+        let grid_y = y + 28.0 + 24.0;
+        section(x, grid_y, "TECLADO", &KEYBOARD);
+        if two {
+            section(x + column_w + 72.0, grid_y, "MOUSE E BARRA", &MOUSE);
+        } else {
+            section(x, grid_y + section_h(KEYBOARD.len()) + 24.0, "MOUSE E BARRA", &MOUSE);
+        }
+        c.pop_clip();
+    }
+
+    fn focus_rect(&self, hit: Hit) -> Option<Rect> {
+        let l = &self.layout;
+        Some(match hit {
+            Hit::Random => l.random,
+            Hit::Help => l.help,
+            Hit::Close => l.close,
+            Hit::ZoomIn => l.zoom_in,
+            Hit::ZoomOut => l.zoom_out,
+            Hit::Tab(i) => l.tabs[i].inset(2.0, layout::EDGE),
+            Hit::PlayingFavorite => l.playing_favorite,
+            Hit::Previous => l.previous,
+            Hit::PlayPause => l.play,
+            Hit::Next => l.next,
+            Hit::Stop => l.stop,
+            Hit::Mute => l.mute,
+            Hit::Slider => l.slider,
+            Hit::Output => l.output,
+            _ => return None,
+        })
+    }
+
+    fn paint_focus(&self, c: &Canvas) {
+        if !self.focus_visible {
+            return;
+        }
+        if let Some(r) = self.focus.and_then(|h| self.focus_rect(h)) {
+            c.outline(r, 4.0, self.theme.accent, 1.0, 1.5);
+        }
+    }
+
+    fn paint_tooltip(&self, c: &Canvas) {
+        let show = self.tooltip || (self.copied && self.hover == Hit::Track);
+        let Some(text) = self.tooltip_text(self.hover).filter(|_| show) else { return };
+        let t = &self.theme;
+        let w = (c.fonts.measure(&text, &c.fonts.caption) + 16.0).min(320.0);
+        let (mx, my) = self.mouse;
+        let x = (mx + 12.0).min(self.layout.width - w - 4.0).max(4.0);
+        let mut y = my + 20.0;
+        if y + 24.0 > self.layout.height - 4.0 {
+            y = my - 28.0;
+        }
+        let r = Rect::new(x, y, w, 24.0);
+        c.round(r, 4.0, mix(t.background, t.foreground, 0.1), 1.0);
+        c.outline(r, 4.0, t.foreground, 0.15, 1.0);
+        c.text(r.inset(8.0, 0.0), &text, &c.fonts.caption, t.foreground, 1.0, Align::Left);
+    }
+}
+
+unsafe fn copy_to_clipboard(hwnd: HWND, text: &str) -> Result<()> {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    OpenClipboard(hwnd)?;
+    let result = (|| {
+        EmptyClipboard()?;
+        let memory = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2)?;
+        let pointer = GlobalLock(memory) as *mut u16;
+        if pointer.is_null() {
+            return Err(windows::core::Error::from_win32());
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), pointer, wide.len());
+        let _ = GlobalUnlock(memory);
+        // The clipboard owns the memory once this succeeds.
+        SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(memory.0))?;
+        Ok(())
+    })();
+    let _ = CloseClipboard();
+    result
+}
+
+fn colorref(rgb: u32) -> COLORREF {
+    COLORREF(((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff))
+}
+
+fn point(app: &App, lparam: LPARAM) -> (f32, f32) {
+    let scale = 96.0 / app.dpi;
+    ((lparam.0 as u16 as i16) as f32 * scale, ((lparam.0 >> 16) as u16 as i16) as f32 * scale)
+}
+
+unsafe extern "system" fn edit_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let original: WNDPROC = std::mem::transmute(EDIT_PROC.get());
+    match message {
+        WM_KEYDOWN => {
+            let vk = VIRTUAL_KEY(wparam.0 as u16);
+            if matches!(vk, VK_ESCAPE | VK_RETURN | VK_TAB) {
+                with_app(|app| app.edit_key(vk));
+                flush();
+                return LRESULT(0);
+            }
+        }
+        // Swallow the characters of the keys handled above (the EDIT would beep).
+        WM_CHAR if matches!(wparam.0 as u32, 0x1b | 0x0d | 0x09) => return LRESULT(0),
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            let focused = message == WM_SETFOCUS;
+            with_app(|app| {
+                if focused {
+                    app.focus = Some(Hit::Search);
+                    app.focus_visible = false;
+                } else if app.focus == Some(Hit::Search) {
+                    app.focus = None;
+                }
+                app.invalidate();
+            });
+        }
+        _ => {}
+    }
+    CallWindowProcW(original, hwnd, message, wparam, lparam)
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        WM_NCCALCSIZE if wparam.0 != 0 => return LRESULT(0),
+        WM_DPICHANGED => {
+            let suggested = *(lparam.0 as *const RECT);
+            with_app(|app| {
+                app.dpi = (wparam.0 & 0xffff) as f32;
+                if let Some(target) = &app.target {
+                    target.SetDpi(app.dpi, app.dpi);
+                }
+                app.globe.set_drag_threshold(GetSystemMetrics(SM_CXDRAG) as f64 * 96.0 / app.dpi as f64);
+            });
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            with_app(|app| app.relayout());
+            flush();
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    let handled = APP.with(|cell| {
+        let Ok(mut borrow) = cell.try_borrow_mut() else { return None };
+        let app = borrow.as_mut()?;
+        let now = Instant::now();
+        let mut repaint = false;
+        match message {
+            WM_PAINT => {
+                // Validate first: render() may invalidate again (lost device) and that must stick.
+                let _ = ValidateRect(hwnd, None);
+                let animating = app.globe.tick(now);
+                if let Err(e) = app.render() {
+                    eprintln!("paint: {e}");
+                }
+                // Present waits for vsync, so a self-invalidating paint runs at the display rate.
+                repaint = animating || app.globe.animating();
+            }
+            WM_ERASEBKGND => return Some(LRESULT(1)),
+            WM_SIZE => {
+                let mut rect = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rect);
+                if rect.right == 0 || rect.bottom == 0 {
+                    app.globe.hidden();
+                } else {
+                    if let Some(target) = &app.target {
+                        let _ = target.Resize(&D2D_SIZE_U { width: rect.right as u32, height: rect.bottom as u32 });
+                    }
+                    app.relayout();
+                }
+            }
+            WM_GETMINMAXINFO => {
+                let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                let _ = GetMonitorInfoW(monitor, &mut mi);
+                let scale = app.dpi / 96.0;
+                let work = mi.rcWork;
+                let preferred = layout::preferred_size(
+                    (work.right - work.left) as f32 / scale,
+                    (work.bottom - work.top) as f32 / scale,
+                );
+                let (mw, mh) = layout::minimum_size(preferred);
+                info.ptMinTrackSize = POINT { x: (mw * scale) as i32, y: (mh * scale) as i32 };
+                return Some(LRESULT(0));
+            }
+            WM_NCHITTEST => {
+                let mut p = POINT { x: (lparam.0 as u16 as i16) as i32, y: ((lparam.0 >> 16) as u16 as i16) as i32 };
+                let _ = ScreenToClient(hwnd, &mut p);
+                let scale = 96.0 / app.dpi;
+                let (x, y) = (p.x as f32 * scale, p.y as f32 * scale);
+                let (w, h) = (app.layout.width, app.layout.height);
+                let (left, right, top, bottom) =
+                    (x < RESIZE_BORDER, x >= w - RESIZE_BORDER, y < RESIZE_BORDER, y >= h - RESIZE_BORDER);
+                let code = match (left, right, top, bottom) {
+                    (true, _, true, _) => HTTOPLEFT,
+                    (_, true, true, _) => HTTOPRIGHT,
+                    (true, _, _, true) => HTBOTTOMLEFT,
+                    (_, true, _, true) => HTBOTTOMRIGHT,
+                    (true, ..) => HTLEFT,
+                    (_, true, ..) => HTRIGHT,
+                    (_, _, true, _) => HTTOP,
+                    (.., true) => HTBOTTOM,
+                    _ if app.hit(x, y) == Hit::Caption => HTCAPTION,
+                    _ => HTCLIENT,
+                };
+                return Some(LRESULT(code as isize));
+            }
+            WM_SETCURSOR if (lparam.0 & 0xffff) as u32 == HTCLIENT => {
+                let _ = SetCursor(LoadCursorW(None, app.cursor()).unwrap_or_default());
+                return Some(LRESULT(1));
+            }
+            WM_STATUS => app.on_status(),
+            WM_CLOSE => {
+                app.flush_volume();
+                return None;
+            }
+            WM_DONE => app.drain(),
+            WM_TIMER => match wparam.0 {
+                TIMER_SEARCH => {
+                    let _ = KillTimer(hwnd, TIMER_SEARCH);
+                    // Leaving search (tabs, random, a country) cancels the pending debounce.
+                    if app.atlas.mode() == Mode::Search {
+                        let text = app.edit_text();
+                        let effects = app.atlas.search(&text);
+                        app.run_effects(effects);
+                    }
+                }
+                TIMER_EXPAND => app.expand(),
+                TIMER_VOLUME => app.flush_volume(),
+                TIMER_TOOLTIP => {
+                    let _ = KillTimer(hwnd, TIMER_TOOLTIP);
+                    app.tooltip = app.drag == Drag::None;
+                    app.invalidate();
+                }
+                TIMER_COPIED => {
+                    let _ = KillTimer(hwnd, TIMER_COPIED);
+                    app.copied = false;
+                    app.invalidate();
+                }
+                TIMER_COUNTRY => app.check_country_cache(),
+                _ => {}
+            },
+            WM_COMMAND if (wparam.0 >> 16) as u32 == EN_CHANGE => app.edit_changed(),
+            WM_CTLCOLOREDIT => {
+                let dc = HDC(wparam.0 as _);
+                SetTextColor(dc, colorref(app.theme.foreground));
+                SetBkColor(dc, colorref(app.theme.control_fill()));
+                return Some(LRESULT(app.edit_brush.0 as isize));
+            }
+            WM_SETTINGCHANGE => {
+                app.apply_theme();
+            }
+            WM_ACTIVATE if (wparam.0 & 0xffff) as u32 != WA_INACTIVE => {
+                if app.focus == Some(Hit::Search) {
+                    app.deferred.push(Deferred::Focus(app.edit));
+                }
+            }
+            WM_KEYDOWN => {
+                if !app.key(VIRTUAL_KEY(wparam.0 as u16)) {
+                    return None;
+                }
+            }
+            WM_CHAR => {
+                if let Some(c) = char::from_u32(wparam.0 as u32).filter(|c| !c.is_control() && *c != ' ') {
+                    app.char(c);
+                }
+            }
+            WM_MOUSEMOVE => {
+                if !app.tracking {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    app.tracking = TrackMouseEvent(&mut track).is_ok();
+                }
+                let (x, y) = point(app, lparam);
+                app.mouse_move(x, y);
+            }
+            WM_MOUSELEAVE => {
+                app.tracking = false;
+                if app.drag == Drag::None {
+                    app.globe.pointer_leave();
+                    app.hover = Hit::None;
+                    app.tooltip = false;
+                    app.mouse = (-1.0, -1.0);
+                    app.invalidate();
+                }
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let (x, y) = point(app, lparam);
+                app.button_down(x, y);
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = point(app, lparam);
+                app.button_up(x, y);
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = point(app, lparam);
+                if app.hit(x, y) == Hit::Slider {
+                    app.player.toggle_mute();
+                }
+            }
+            WM_CAPTURECHANGED => {
+                if app.drag == Drag::Globe {
+                    app.globe.pointer_cancel();
+                }
+                if app.drag == Drag::Slider {
+                    app.flush_volume();
+                }
+                app.drag = Drag::None;
+            }
+            WM_MOUSEWHEEL => {
+                let mut p = POINT { x: (lparam.0 as u16 as i16) as i32, y: ((lparam.0 >> 16) as u16 as i16) as i32 };
+                let _ = ScreenToClient(hwnd, &mut p);
+                let scale = 96.0 / app.dpi;
+                let delta = ((wparam.0 >> 16) as u16 as i16) as f64;
+                app.wheel(p.x as f32 * scale, p.y as f32 * scale, delta);
+            }
+            _ => return None,
+        }
+        if repaint {
+            app.invalidate();
+        }
+        Some(LRESULT(0))
+    });
+    flush();
+    handled.unwrap_or_else(|| DefWindowProcW(hwnd, message, wparam, lparam))
+}

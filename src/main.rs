@@ -1,8 +1,8 @@
-//! taskbar-radio-atlas-bsk. Until the taskbar widget and window land (F4/F5), the binary is a
-//! console front end to the core: station directory, caches, saved state and the player.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! taskbar-radio-atlas-bsk: the Radio Atlas window, plus a few console commands for the core
+//! (station directory, caches and saved state).
 
-mod console;
-mod globe_window;
+mod window;
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -10,17 +10,22 @@ use std::process::ExitCode;
 use taskbar_radio_atlas_bsk::{api::Client, model, paths, state::StateStore};
 
 const USAGE: &str = "usage:
+  taskbar-radio-atlas-bsk
   taskbar-radio-atlas-bsk --list world
   taskbar-radio-atlas-bsk --list country <CC>
   taskbar-radio-atlas-bsk --list search <text>
   taskbar-radio-atlas-bsk --list random
-  taskbar-radio-atlas-bsk --play world|random|country <CC>|search <text>|url <URL>
-  taskbar-radio-atlas-bsk --globe [--light] [--bench]
-  taskbar-radio-atlas-bsk --state";
+  taskbar-radio-atlas-bsk --state
+  taskbar-radio-atlas-bsk --bench";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if !args.is_empty() {
+        // A GUI-subsystem exe has no console; borrow the terminal that started it.
+        use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -45,25 +50,8 @@ fn run(args: &[&str]) -> Result<(), String> {
     }
     let client = Client::new(paths::cache_dir().ok_or("LOCALAPPDATA is not set")?);
     let stations = match args {
-        ["--globe", flags @ ..] if flags.iter().all(|f| ["--light", "--bench"].contains(f)) => {
-            return globe_window::run(flags, &client);
-        }
-        ["--play", source @ ..] => {
-            let stations = match source {
-                ["world"] => client.world(),
-                ["random"] => client.random(&[]),
-                ["country", code] => client.country(code),
-                ["search", text @ ..] if !text.is_empty() => client.search(&text.join(" ")),
-                ["url", url] => {
-                    Ok(vec![model::Station { name: url.to_string(), url: url.to_string(), ..Default::default() }])
-                }
-                _ => return Err(USAGE.into()),
-            }?;
-            if stations.is_empty() {
-                return Err("Nenhuma estação encontrada".into());
-            }
-            return console::run(stations, client);
-        }
+        [] => return window::run(client, false),
+        ["--bench"] => return window::run(client, true),
         ["--list", "world"] => client.world(),
         ["--list", "country", code] => client.country(code),
         ["--list", "search", text @ ..] if !text.is_empty() => client.search(&text.join(" ")),
