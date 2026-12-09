@@ -1,0 +1,289 @@
+//! Station data model and the pure list logic ported from the original `RadioModel.js`.
+
+use serde::{Deserialize, Serialize};
+
+/// One radio station, already normalized (field limits from the original `radio-fetch`).
+/// Serialized with the original's camelCase names so caches and `state.json` keep its schema.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Station {
+    pub uuid: String,
+    pub name: String,
+    pub url: String,
+    pub homepage: String,
+    pub favicon: String,
+    pub country: String,
+    pub country_code: String,
+    pub state: String,
+    pub language: String,
+    pub tags: String,
+    pub codec: String,
+    pub bitrate: f64,
+    pub votes: f64,
+    pub clicks: f64,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    /// Set when the coordinates were estimated from the country (`mergeGeoStations`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub estimated_location: bool,
+}
+
+pub fn clamp(value: f64, minimum: f64, maximum: f64) -> f64 {
+    if value.is_nan() || minimum.is_nan() || maximum.is_nan() {
+        f64::NAN
+    } else {
+        value.min(maximum).max(minimum)
+    }
+}
+
+pub fn combine_stations(groups: &[&[Station]], maximum: Option<usize>, replace_duplicates: bool) -> Vec<Station> {
+    let limit = maximum.filter(|&n| n > 0).unwrap_or(500);
+    let mut output = Vec::new();
+    let mut seen = std::collections::HashMap::new();
+    for (group, rows) in groups.iter().enumerate() {
+        for station in *rows {
+            if station.uuid.is_empty() {
+                continue;
+            }
+            if let Some(&index) = seen.get(&station.uuid) {
+                if replace_duplicates && group > 0 {
+                    output[index] = station.clone();
+                }
+            } else if output.len() < limit {
+                seen.insert(&station.uuid, output.len());
+                output.push(station.clone());
+            }
+        }
+    }
+    output
+}
+
+pub fn merge_stations(primary: &[Station], secondary: &[Station], maximum: Option<usize>) -> Vec<Station> {
+    combine_stations(&[primary, secondary], maximum, true)
+}
+
+pub fn prioritize_stations(priority: &[Station], fallback: &[Station], maximum: Option<usize>) -> Vec<Station> {
+    combine_stations(&[priority, fallback], maximum, false)
+}
+
+pub fn search_stations(stations: &[Station], query: &str, maximum: Option<usize>) -> Vec<Station> {
+    let wanted = query.trim().to_lowercase();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let country = crate::geo::search_country_code(&wanted);
+    stations
+        .iter()
+        .filter(|s| {
+            country.is_some_and(|code| s.country_code.to_uppercase() == code)
+                || [
+                    s.name.as_str(),
+                    if country.is_none() { s.country.as_str() } else { "" },
+                    if country.is_none() { s.country_code.as_str() } else { "" },
+                    &s.state,
+                    &s.language,
+                    &s.tags,
+                    &s.codec,
+                ]
+                .iter()
+                .any(|field| field.to_lowercase().contains(&wanted))
+        })
+        .take(maximum.filter(|&n| n > 0).unwrap_or(150))
+        .cloned()
+        .collect()
+}
+
+pub fn stations_for_country(stations: &[Station], code: &str, maximum: Option<usize>) -> Vec<Station> {
+    let wanted = code.to_uppercase();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    stations
+        .iter()
+        .filter(|s| s.country_code.to_uppercase() == wanted)
+        .take(maximum.filter(|&n| n > 0).unwrap_or(150))
+        .cloned()
+        .collect()
+}
+
+pub fn utf8_length(text: &str) -> usize {
+    text.len()
+}
+
+pub fn index_by_uuid(stations: &[Station], uuid: &str) -> Option<usize> {
+    stations.iter().position(|s| s.uuid == uuid)
+}
+
+pub fn station_window(stations: &[Station], uuid: &str, maximum: Option<usize>) -> Vec<Station> {
+    let Some(index) = index_by_uuid(stations, uuid) else {
+        return Vec::new();
+    };
+    let mut limit = stations.len().min(maximum.filter(|&n| n > 0).unwrap_or(500));
+    loop {
+        let start = (index + stations.len() - (limit - 1) / 2) % stations.len();
+        let output: Vec<_> = (0..limit).map(|i| &stations[(start + i) % stations.len()]).collect();
+        if serde_json::to_vec(&output).is_ok_and(|json| json.len() < 4_194_304) {
+            return output.into_iter().cloned().collect();
+        }
+        if limit == 1 {
+            return Vec::new();
+        }
+        limit = (limit / 2).max(1);
+    }
+}
+
+pub fn clean_text(value: &str) -> String {
+    let filtered: String = value
+        .chars()
+        .filter(|&c| {
+            !matches!(c,
+        '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}' | '\u{00ad}' |
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' |
+        '\u{2060}'..='\u{2069}' | '\u{feff}')
+        })
+        .collect();
+    filtered.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn compact_tags(tags: &str, maximum: Option<usize>) -> String {
+    let mut parts = Vec::new();
+    for part in tags.split(',').map(clean_text) {
+        if !part.is_empty() && !parts.contains(&part) {
+            parts.push(part);
+        }
+        if parts.len() >= maximum.filter(|&n| n > 0).unwrap_or(2) {
+            break;
+        }
+    }
+    parts.join(" · ")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TrackParts {
+    pub artist: String,
+    pub title: String,
+}
+
+pub fn track_parts(raw_title: &str, station_name: &str) -> TrackParts {
+    let cleaned = clean_text(raw_title);
+    let mut title = cleaned.trim_start_matches(|c: char| c.is_whitespace() || ":|-–—·".contains(c)).trim();
+    let station = clean_text(station_name);
+    // Like the original: compare lowercased text (Rust applies the same final-sigma rule as JS),
+    // then cut the title at the station name's UTF-16 length.
+    let prefix_end = (!station.is_empty() && title.to_lowercase().starts_with(&station.to_lowercase()))
+        .then(|| {
+            let units = station.encode_utf16().count();
+            let mut seen = 0;
+            title.char_indices().map(|(index, c)| (index, c.len_utf16())).chain([(title.len(), 0)]).find_map(
+                |(index, width)| {
+                    let at = (seen == units).then_some(index);
+                    seen += width;
+                    at
+                },
+            )
+        })
+        .flatten();
+    if let Some(end) = prefix_end {
+        let rest = &title[end..];
+        if rest.is_empty() {
+            title = "";
+        } else {
+            let trimmed = rest.trim_start();
+            let separator = trimmed.chars().next();
+            let spaced = rest.len() != trimmed.len()
+                && separator.is_some_and(|c| "-–—|·:/".contains(c))
+                && trimmed.chars().nth(1).is_some_and(char::is_whitespace);
+            if spaced || separator.is_some_and(|c| ":|·".contains(c)) {
+                title = rest.trim_start_matches(|c: char| c.is_whitespace() || ":|-–—·/".contains(c)).trim();
+            }
+        }
+    }
+    for (index, c) in title.char_indices() {
+        if "-–—".contains(c)
+            && title[..index].ends_with(char::is_whitespace)
+            && title[index + c.len_utf8()..].starts_with(char::is_whitespace)
+        {
+            let artist = title[..index].trim();
+            let song = title[index + c.len_utf8()..].trim();
+            if !artist.is_empty() && !song.is_empty() {
+                return TrackParts { artist: artist.into(), title: song.into() };
+            }
+        }
+    }
+    TrackParts { artist: String::new(), title: title.into() }
+}
+
+pub fn join_parts(parts: &[&str]) -> String {
+    let mut output = Vec::new();
+    for part in parts {
+        let clean = clean_text(part);
+        let trimmed = clean.trim_matches(|c: char| c.is_whitespace() || "·|,-".contains(c));
+        if !trimmed.is_empty() && !output.iter().any(|s: &String| s == trimmed) {
+            output.push(trimmed.to_owned());
+        }
+    }
+    output.join(" · ")
+}
+
+pub fn station_meta(station: &Station) -> String {
+    let bitrate = if station.bitrate > 0.0 { format!("{} kbps", station.bitrate) } else { String::new() };
+    join_parts(&[&station.country_code, &station.codec, &bitrate])
+}
+
+pub fn station_details(station: &Station, tag_limit: Option<usize>) -> String {
+    let meta = station_meta(station);
+    let tags = compact_tags(&station.tags, tag_limit);
+    let mut parts = vec![meta.as_str()];
+    if !tags.is_empty() {
+        parts.extend(tags.split(" · "));
+    }
+    join_parts(&parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn model_lists_and_text() {
+        let rows: Vec<_> = (0..8).map(|i| Station { uuid: format!("queue-{i}"), ..Station::default() }).collect();
+        assert_eq!(
+            station_window(&rows, "queue-0", Some(5)).iter().map(|s| s.uuid.as_str()).collect::<Vec<_>>(),
+            ["queue-6", "queue-7", "queue-0", "queue-1", "queue-2"]
+        );
+        assert_eq!(clean_text("\u{200f}  Radio\u{200b}  Breza \u{7}"), "Radio Breza");
+        assert_eq!(compact_tags("jazz, soul, jazz", None), "jazz · soul");
+        assert_eq!(
+            track_parts("Radio Breza: Artist - Song", "Radio Breza"),
+            TrackParts { artist: "Artist".into(), title: "Song".into() }
+        );
+        assert_eq!(track_parts("Rockwell - Song", "Rock").artist, "Rockwell");
+        let countries = vec![
+            Station { country_code: "US".into(), ..Station::default() },
+            Station { country_code: "GB".into(), ..Station::default() },
+        ];
+        assert_eq!(search_stations(&countries, "USA", None).len(), 1);
+        assert_eq!(search_stations(&countries, "UK", None).len(), 1);
+        let huge = vec![Station { uuid: "huge".into(), name: "x".repeat(4_194_304), ..Station::default() }];
+        assert!(station_window(&huge, "huge", None).is_empty());
+        let large: Vec<_> = (0..16)
+            .map(|i| Station { uuid: i.to_string(), homepage: "漢".repeat(100_000), ..Station::default() })
+            .collect();
+        let window = station_window(&large, "0", None);
+        assert_eq!(window.len(), 8);
+        assert!(serde_json::to_vec(&window).expect("serialize").len() < 4_194_304);
+        let mut refreshed = rows[0].clone();
+        refreshed.name = "fresh".into();
+        assert_eq!(merge_stations(&rows, &[refreshed.clone()], Some(2))[0].name, "fresh");
+        assert_eq!(prioritize_stations(&rows, &[refreshed], Some(2))[0].name, "");
+        assert_eq!(track_parts("Radio Breza - Song", "Radio Breza").title, "Song");
+        assert_eq!(track_parts("Radio Breza", "Radio Breza").title, "");
+        assert_eq!(track_parts("Radiohead - Creep", "Radio").artist, "Radiohead");
+        let short = track_parts("K: Artist - Song", "K");
+        assert_eq!((short.artist.as_str(), short.title.as_str()), ("Artist", "Song"));
+        // Kelvin sign lowercases to a 1-byte `k`: the cut must follow the title's own boundary.
+        let kelvin = track_parts("\u{212A}: Artist - Song", "k");
+        assert_eq!((kelvin.artist.as_str(), kelvin.title.as_str()), ("Artist", "Song"));
+        assert_eq!(track_parts("école fm: Artist - Song", "ÉCOLE FM").artist, "Artist");
+        assert_eq!(track_parts("ΟΣ: Artist - Song", "ος").artist, "Artist");
+    }
+}

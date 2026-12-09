@@ -1,0 +1,12 @@
+//! Shared core of taskbar-radio-atlas-bsk.
+
+pub mod api;
+pub mod geo;
+pub mod model;
+pub mod net;
+pub mod netguard;
+pub mod paths;
+pub mod player;
+pub mod smtc;
+pub mod state;
+pub mod ui;
