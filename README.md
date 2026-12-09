@@ -1,12 +1,12 @@
 # taskbar-radio-atlas-bsk
 
-Rádios ao vivo do mundo inteiro num globo giratório, aberto pela barra de tarefas do Windows 11. Port nativo em Rust do [omarchy-radio-atlas](https://github.com/AksharP5/omarchy-radio-atlas) (Linux/Quickshell).
+Rádios ao vivo do mundo inteiro num globo giratório, para abrir pela barra de tarefas do Windows 11. Port nativo em Rust do [omarchy-radio-atlas](https://github.com/AksharP5/omarchy-radio-atlas) (Linux/Quickshell).
 
 > **Em desenvolvimento.** Núcleo, player e globo estão prontos e testados. A janela completa, o widget da barra e a primeira release ainda não existem. Por enquanto o app roda só pela linha de comando.
 
 - **Leve:** um executável portátil (~1,1 MB), sem runtime, sem instalador.
 - **Sem administrador:** só APIs do próprio Windows (Direct2D, Media Foundation, WASAPI).
-- **Rede mínima:** fala apenas com a API do [Radio Browser](https://www.radio-browser.info/) e com a rádio escolhida, recusando endereços de rede local.
+- **Rede mínima:** fala apenas com a API do [Radio Browser](https://www.radio-browser.info/) e com os servidores da rádio escolhida (playlists e redirecionamentos podem apontar outros hosts), sempre recusando endereços de rede local.
 
 ## Estado
 
