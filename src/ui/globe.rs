@@ -20,7 +20,6 @@ const DECELERATION: f64 = 1800.0;
 const MAXIMUM_FRAME: f64 = 0.1;
 const MAXIMUM_SAMPLE_AGE: f64 = 0.1;
 const SAMPLE_WINDOW: f64 = 0.25;
-const ZOOM_DURATION: f64 = 0.18;
 const MARKER_MARGIN: f64 = 12.0;
 /// Viewport margin for polygon clipping: wider than any stroke, so cut edges stay off screen.
 const CLIP_MARGIN: f64 = 4.0;
@@ -493,13 +492,6 @@ struct Sample {
     velocity_at: Option<Instant>,
 }
 
-#[derive(Clone, Copy)]
-struct Zoom {
-    from: f64,
-    to: f64,
-    start: Instant,
-}
-
 pub struct Globe {
     pub camera: Camera,
     width: f64,
@@ -523,7 +515,6 @@ pub struct Globe {
     velocity: (f64, f64),
     kinetic: bool,
     last_frame: Instant,
-    zoom: Option<Zoom>,
     drag_threshold: f64,
 }
 
@@ -572,7 +563,6 @@ impl Globe {
             velocity: (0.0, 0.0),
             kinetic: false,
             last_frame: Instant::now(),
-            zoom: None,
             drag_threshold: 4.0,
         }
     }
@@ -605,7 +595,7 @@ impl Globe {
         &self.active_country
     }
     pub fn animating(&self) -> bool {
-        self.kinetic || self.zoom.is_some()
+        self.kinetic
     }
 
     pub fn set_size(&mut self, width: f64, height: f64) {
@@ -657,11 +647,10 @@ impl Globe {
         self.active_country = code.to_uppercase();
     }
 
-    /// The globe stopped being visible (window hidden or minimized): like the original's
-    /// `onVisibleChanged`, stop the flick (dropping its landing) and the zoom animation.
+    /// The globe stopped being visible (panel hidden): like the original's `onVisibleChanged`,
+    /// stop the flick and drop its landing.
     pub fn hidden(&mut self) {
         self.stop_kinetic(true);
-        self.zoom = None;
     }
 
     pub fn focus_coordinate(&mut self, latitude: f64, longitude: f64) {
@@ -669,7 +658,6 @@ impl Globe {
             return;
         }
         self.stop_kinetic(true);
-        self.zoom = None;
         self.camera.latitude = latitude.clamp(-LATITUDE_LIMIT, LATITUDE_LIMIT);
         self.camera.longitude = geo::wrap_longitude(longitude);
     }
@@ -779,7 +767,6 @@ impl Globe {
     pub fn pointer_down(&mut self, x: f64, y: f64) -> Vec<Event> {
         let caught = self.kinetic;
         self.stop_kinetic(true);
-        self.zoom = None;
         // Catching a spinning globe must not also activate what lies under the pointer.
         self.suppress_tap = caught;
         self.hovered = None;
@@ -807,7 +794,6 @@ impl Globe {
                 press.dragging = true;
                 self.press = Some(press);
                 self.stop_kinetic(true);
-                self.zoom = None;
                 self.suppress_tap = false;
                 self.hovered = None;
                 self.sample = Some(Sample { position: (x, y), at: now, velocity: (0.0, 0.0), velocity_at: None });
@@ -866,7 +852,6 @@ impl Globe {
     /// Mouse wheel, 120 per notch: direct, unanimated zoom by `exp(delta / 720)`.
     pub fn wheel(&mut self, delta: f64) -> Vec<Event> {
         self.stop_kinetic(true);
-        self.zoom = None;
         self.suppress_tap = false;
         self.hovered = None;
         self.camera.scale = (self.camera.scale * (delta / 720.0).exp()).clamp(MINIMUM_SCALE, MAXIMUM_SCALE);
@@ -874,46 +859,8 @@ impl Globe {
         vec![Event::InteractionStarted]
     }
 
-    pub fn zoom_in(&mut self, now: Instant) -> Vec<Event> {
-        self.zoom_by(1.5, now)
-    }
-    pub fn zoom_out(&mut self, now: Instant) -> Vec<Event> {
-        self.zoom_by(1.0 / 1.5, now)
-    }
-    pub fn can_zoom_in(&self) -> bool {
-        self.zoom_target() < MAXIMUM_SCALE - 0.001
-    }
-    pub fn can_zoom_out(&self) -> bool {
-        self.zoom_target() > MINIMUM_SCALE + 0.001
-    }
-    fn zoom_target(&self) -> f64 {
-        self.zoom.map_or(self.camera.scale, |z| z.to)
-    }
-
-    /// Button zoom: 180 ms ease-out-cubic towards the target, from the current scale.
-    fn zoom_by(&mut self, factor: f64, now: Instant) -> Vec<Event> {
-        self.stop_kinetic(true);
-        self.suppress_tap = false;
-        self.hovered = None;
-        let target = (self.zoom_target() * factor).clamp(MINIMUM_SCALE, MAXIMUM_SCALE);
-        self.zoom = None;
-        if (target - self.camera.scale).abs() >= 0.001 {
-            self.zoom = Some(Zoom { from: self.camera.scale, to: target, start: now });
-        }
-        vec![Event::InteractionStarted]
-    }
-
-    /// Advances the zoom animation and the flick; true while more frames are needed.
+    /// Advances the flick; true while more frames are needed.
     pub fn tick(&mut self, now: Instant) -> bool {
-        if let Some(zoom) = self.zoom {
-            let t = (now.saturating_duration_since(zoom.start).as_secs_f64() / ZOOM_DURATION).clamp(0.0, 1.0);
-            let eased = 1.0 - (1.0 - t).powi(3);
-            self.camera.scale = zoom.from + (zoom.to - zoom.from) * eased;
-            if t >= 1.0 {
-                self.zoom = None;
-            }
-            self.update_highlight_position();
-        }
         if self.kinetic {
             let elapsed = now.saturating_duration_since(self.last_frame).as_secs_f64();
             self.last_frame = now;
@@ -1164,14 +1111,11 @@ mod tests {
         assert!(g.animating());
         assert!(!g.tick(ms(600))); // 270 ms frame: cancelled
         assert_eq!(g.highlighted(), None);
-        // Hiding stops a flick (and its landing) and, separately, a zoom animation.
+        // Hiding stops a flick and drops its landing.
         assert!(g.start_kinetic(800.0, 0.0, ms(700)));
         g.hidden();
         assert!(!g.animating() && !g.tick(ms(716)));
         assert_eq!(g.highlighted(), None);
-        g.zoom_in(ms(800));
-        g.hidden();
-        assert!(!g.animating());
     }
 
     #[test]
@@ -1233,28 +1177,19 @@ mod tests {
     }
 
     #[test]
-    fn zoom_animates_for_180_ms_and_wheel_is_direct() {
+    fn wheel_zooms_directly_within_limits() {
         let mut g = globe();
-        let t = Instant::now();
-        g.zoom_in(t);
-        assert!(g.tick(t + Duration::from_millis(90)));
-        let mid = g.camera.scale;
-        assert!(mid > 1.0 && mid < 1.5 && mid > 1.0 + 0.5 * 0.5, "ease-out runs ahead of linear");
-        assert!(!g.tick(t + Duration::from_millis(180)));
-        assert_eq!(g.camera.scale, 1.5);
-        // A second press mid-animation compounds on the target, not the current scale.
-        g.zoom_in(t);
-        g.zoom_in(t);
-        assert!(!g.tick(t + Duration::from_secs(1)));
-        assert!((g.camera.scale - 1.5 * 2.25).abs() < 1e-9);
         g.wheel(120.0);
-        assert!((g.camera.scale - 1.5 * 2.25 * (120.0f64 / 720.0).exp()).abs() < 1e-9);
-        for _ in 0..40 {
+        assert!((g.camera.scale - (120.0f64 / 720.0).exp()).abs() < 1e-9);
+        assert!(!g.animating());
+        for _ in 0..80 {
             g.wheel(120.0);
         }
         assert_eq!(g.camera.scale, 24.0);
-        assert!(!g.can_zoom_in() && g.can_zoom_out());
-        assert!(!g.zoom_in(t).is_empty() && !g.animating());
+        for _ in 0..80 {
+            g.wheel(-120.0);
+        }
+        assert_eq!(g.camera.scale, 0.72);
     }
 
     #[test]

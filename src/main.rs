@@ -1,7 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! taskbar-radio-atlas-bsk: the Radio Atlas window, plus a few console commands for the core
-//! (station directory, caches and saved state).
+//! taskbar-radio-atlas-bsk: the Radio Atlas taskbar widget and its panel, plus a few console
+//! commands for the core (station directory, caches and saved state).
 
+mod bar;
+mod diag;
+mod settings;
+mod widget;
 mod window;
 
 use std::io::Write;
@@ -10,7 +14,9 @@ use std::process::ExitCode;
 use taskbar_radio_atlas_bsk::{api::Client, model, paths, state::StateStore};
 
 const USAGE: &str = "usage:
-  taskbar-radio-atlas-bsk
+  taskbar-radio-atlas-bsk              open the panel (starting in the taskbar if needed)
+  taskbar-radio-atlas-bsk --startup    start in the taskbar without opening the panel
+  taskbar-radio-atlas-bsk --quit       close the running instance
   taskbar-radio-atlas-bsk --list world
   taskbar-radio-atlas-bsk --list country <CC>
   taskbar-radio-atlas-bsk --list search <text>
@@ -21,7 +27,7 @@ const USAGE: &str = "usage:
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    if !args.is_empty() {
+    if !args.is_empty() && args != [settings::STARTUP_ARG] {
         // A GUI-subsystem exe has no console; borrow the terminal that started it.
         use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
@@ -50,8 +56,11 @@ fn run(args: &[&str]) -> Result<(), String> {
     }
     let client = Client::new(paths::cache_dir().ok_or("LOCALAPPDATA is not set")?);
     let stations = match args {
-        [] => return window::run(client, false),
-        ["--bench"] => return window::run(client, true),
+        [] | [settings::STARTUP_ARG] => return run_app(client, args.is_empty()),
+        ["--quit"] => {
+            return if widget::quit_running() { Ok(()) } else { Err("Radio Atlas não está aberto".into()) };
+        }
+        ["--bench"] => return window::run(client, true, true),
         ["--list", "world"] => client.world(),
         ["--list", "country", code] => client.country(code),
         ["--list", "search", text @ ..] if !text.is_empty() => client.search(&text.join(" ")),
@@ -74,4 +83,37 @@ fn run(args: &[&str]) -> Result<(), String> {
     // A stale cache answers at once and refreshes behind it; the process must outlive that.
     client.wait_for_refreshes();
     printed
+}
+
+/// One instance per user session: a second launch opens the running one's panel.
+fn run_app(client: Client, open: bool) -> Result<(), String> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    unsafe {
+        let mutex = CreateMutexW(None, false, w!(r"Local\taskbar-radio-atlas-bsk")).map_err(|e| e.to_string())?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(mutex);
+            // The first instance may still be starting: give its controller a few seconds.
+            if open && !(0..50).any(|_| widget::open_running() || sleep_100ms()) {
+                // Started from Explorer there is no console: say it in a dialog.
+                use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+                let text = "O Radio Atlas já está iniciando. Tente de novo em instantes.";
+                MessageBoxW(None, &windows::core::HSTRING::from(text), w!("Radio Atlas"), MB_OK | MB_ICONINFORMATION);
+                return Err(text.into());
+            }
+            return Ok(());
+        }
+        settings::ensure_autostart();
+        diag::start();
+        let result = window::run(client, false, open);
+        let _ = CloseHandle(mutex);
+        result
+    }
+}
+
+/// Always false, so it can sit in a retry condition.
+fn sleep_100ms() -> bool {
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    false
 }

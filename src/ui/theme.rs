@@ -37,11 +37,7 @@ impl Theme {
         let light =
             read_dword(w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("AppsUseLightTheme"))
                 .is_none_or(|v| v != 0);
-        // DWM stores it as 0xAABBGGRR.
-        let accent = read_dword(w!(r"Software\Microsoft\Windows\DWM"), w!("AccentColor"))
-            .map(|abgr| ((abgr & 0xff) << 16) | (abgr & 0xff00) | ((abgr >> 16) & 0xff))
-            .unwrap_or(0x0078d4);
-        Self::new(light, accent)
+        Self::new(light, system_accent())
     }
 
     pub fn globe(&self) -> GlobeTheme {
@@ -70,6 +66,14 @@ impl Theme {
     pub fn control_fill(&self) -> u32 {
         mix(self.background, self.foreground, 0.05)
     }
+}
+
+/// The Windows accent colour as 0xRRGGBB.
+pub fn system_accent() -> u32 {
+    // DWM stores it as 0xAABBGGRR.
+    read_dword(w!(r"Software\Microsoft\Windows\DWM"), w!("AccentColor"))
+        .map(|abgr| ((abgr & 0xff) << 16) | (abgr & 0xff00) | ((abgr >> 16) & 0xff))
+        .unwrap_or(0x0078d4)
 }
 
 /// `a` moved `t` of the way to `b`, per channel.

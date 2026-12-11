@@ -1,11 +1,13 @@
-//! The Radio Atlas window (docs/spec/ui.md §2–§4): header with search, the globe, the station
-//! list and the player, drawn with Direct2D. The search box is a native EDIT child (IME, paste
-//! and selection come with it). Catalog requests and logos run on worker threads.
+//! The Radio Atlas panel: a flyout above the taskbar widget (like taskbar-system-bsk's) with
+//! search, the compact globe, tabs, the station list and the player, drawn with Direct2D
+//! (docs/spec/ui.md §3–§4). It closes when it loses activation or on Escape. The search box is
+//! a native EDIT child (IME, paste and selection come with it). Catalog requests and logos run
+//! on worker threads.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use taskbar_radio_atlas_bsk::{
     api::Client,
@@ -52,7 +54,12 @@ const TIMER_COPIED: usize = 5;
 const TIMER_COUNTRY: usize = 6;
 
 const TOOLTIP_DELAY: u32 = 500;
-const RESIZE_BORDER: f32 = 6.0;
+/// Deactivations right after opening are the taskbar taking focus back from the click, not
+/// the user leaving (taskbar-system-bsk's panel does the same).
+const OPEN_GRACE: Duration = Duration::from_millis(600);
+/// A click on the widget right after a deactivation closed the panel must not reopen it.
+const REOPEN_GUARD: Duration = Duration::from_millis(300);
+const TIMER_FOREGROUND: usize = 7;
 const LOGO_PIXELS: u32 = (layout::LOGO * 2.0) as u32;
 
 /// Results from worker threads.
@@ -66,13 +73,8 @@ enum Done {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
     None,
-    Caption,
     Search,
     Random,
-    Help,
-    Close,
-    ZoomIn,
-    ZoomOut,
     Globe,
     Tab(usize),
     Row(usize),
@@ -89,18 +91,13 @@ enum Hit {
     Output,
     OutputRow(usize),
     Menu,
-    HelpPane,
 }
 
 /// Keyboard focus order for Tab (Qt's focus chain in the original). `None` in `App::focus`
 /// is the list's key catcher.
-const FOCUS_ORDER: [Hit; 18] = [
+const FOCUS_ORDER: [Hit; 14] = [
     Hit::Search,
     Hit::Random,
-    Hit::Help,
-    Hit::Close,
-    Hit::ZoomIn,
-    Hit::ZoomOut,
     Hit::Tab(0),
     Hit::Tab(1),
     Hit::Tab(2),
@@ -132,6 +129,10 @@ enum Deferred {
     EditText(String),
     Focus(HWND),
     Place(HWND, RECT),
+    /// Show (moved to the rect, when given) and bring to the front.
+    Show(Option<RECT>),
+    Hide,
+    Destroy,
 }
 
 struct App {
@@ -169,8 +170,10 @@ struct App {
     outputs_error: String,
     menu_open: bool,
     menu_scroll: f32,
-    help: bool,
-    help_scroll: f32,
+    /// When the panel last opened, for the activation grace.
+    opened_at: Instant,
+    /// Last close by deactivation; None until the first.
+    closed_at: Option<Instant>,
     scroll: f32,
     hover: Hit,
     focus: Option<Hit>,
@@ -190,6 +193,10 @@ struct App {
     rx: Receiver<Done>,
     deferred: Vec<Deferred>,
     immediate: bool,
+    /// The window is open (RadioAtlas.qml `opened`); the catalog only grows while it is.
+    opened: bool,
+    /// A background catalog page is being fetched.
+    expanding: bool,
 }
 
 thread_local! {
@@ -198,11 +205,46 @@ thread_local! {
     static EDIT_PROC: Cell<isize> = const { Cell::new(0) };
 }
 
-pub fn run(client: Client, bench: bool) -> std::result::Result<(), String> {
-    unsafe { open(client, bench).map_err(|e| e.to_string()) }
+/// Runs the app: the panel (hidden until opened) and the taskbar widget. `open` shows the
+/// panel at once; `--bench` measures the panel alone.
+pub fn run(client: Client, bench: bool, open: bool) -> std::result::Result<(), String> {
+    unsafe { start(client, bench, open).map_err(|e| e.to_string()) }
 }
 
-unsafe fn open(client: Client, bench: bool) -> Result<()> {
+/// The panel rect above the widget (or tray icon), sized for that monitor's DPI and work area.
+unsafe fn panel_rect() -> RECT {
+    let anchor = crate::widget::anchor();
+    let monitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = GetMonitorInfoW(monitor, &mut info);
+    let (mut dpi_x, mut dpi_y) = (96, 96);
+    let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+    let scale = dpi_x as f32 / 96.0;
+    let work = info.rcWork;
+    let (w, h) = layout::panel_size((work.right - work.left) as f32 / scale, (work.bottom - work.top) as f32 / scale);
+    let (pw, ph) = ((w * scale).round() as i32, (h * scale).round() as i32);
+    let (x, y, ph) = layout::panel_position(
+        (anchor.left, anchor.top, anchor.right, anchor.bottom),
+        (pw, ph),
+        (work.left, work.top, work.right, work.bottom),
+        (layout::PANEL_GAP * scale).round() as i32,
+    );
+    RECT { left: x, top: y, right: x + pw, bottom: y + ph }
+}
+
+/// The window taking activation is the taskbar (or unknown): the opening click itself, not a
+/// click on another app.
+unsafe fn to_taskbar(other: HWND) -> bool {
+    if other.is_invalid() {
+        return true;
+    }
+    let root = GetAncestor(other, GA_ROOT);
+    let mut class = [0u16; 32];
+    let len = GetClassNameW(root, &mut class) as usize;
+    String::from_utf16_lossy(&class[..len]) == "Shell_TrayWnd"
+}
+
+unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
     // The media controls need a UI thread in a single-threaded apartment.
     CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
     let instance = GetModuleHandleW(None)?;
@@ -217,27 +259,14 @@ unsafe fn open(client: Client, bench: bool) -> Result<()> {
         ..Default::default()
     });
 
-    // Centred on the monitor under the cursor, sized from its work area (ui.md §2.1).
-    let mut cursor = POINT::default();
-    let _ = GetCursorPos(&mut cursor);
-    let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    let _ = GetMonitorInfoW(monitor, &mut info);
-    let (mut dpi_x, mut dpi_y) = (96, 96);
-    let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-    let scale = dpi_x as f32 / 96.0;
-    let work = info.rcWork;
-    let (w, h) =
-        layout::preferred_size((work.right - work.left) as f32 / scale, (work.bottom - work.top) as f32 / scale);
-    let (pw, ph) = ((w * scale) as i32, (h * scale) as i32);
-    let x = work.left + (work.right - work.left - pw) / 2;
-    let y = work.top + (work.bottom - work.top - ph) / 2;
-    let style = WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    let RECT { left: x, top: y, right, bottom } = panel_rect();
+    let (pw, ph) = (right - x, bottom - y);
+    // A tool window: no taskbar button, no Alt+Tab entry, above the taskbar like a flyout.
     let hwnd = CreateWindowExW(
-        WINDOW_EX_STYLE::default(),
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         class,
         w!("Radio Atlas"),
-        style,
+        WS_POPUP | WS_CLIPCHILDREN,
         x,
         y,
         pw,
@@ -340,8 +369,8 @@ unsafe fn open(client: Client, bench: bool) -> Result<()> {
         outputs_error: String::new(),
         menu_open: false,
         menu_scroll: 0.0,
-        help: false,
-        help_scroll: 0.0,
+        opened_at: Instant::now(),
+        closed_at: None,
         scroll: 0.0,
         hover: Hit::None,
         focus: None,
@@ -359,6 +388,8 @@ unsafe fn open(client: Client, bench: bool) -> Result<()> {
         rx,
         deferred: Vec::new(),
         immediate: bench,
+        opened: bench,
+        expanding: false,
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     with_app(|app| {
@@ -368,23 +399,23 @@ unsafe fn open(client: Client, bench: bool) -> Result<()> {
             app.atlas.world = bench_stations();
             let effects = app.atlas.show_world(false);
             app.run_effects(effects);
-        } else {
-            let effects = app.atlas.show_world(true);
-            app.run_effects(effects);
-            app.schedule_expansion(800);
         }
         app.sync_globe();
     });
     flush();
-    let _ = ShowWindow(hwnd, SW_SHOW);
-    let _ = SetForegroundWindow(hwnd);
-    let _ = SetFocus(hwnd);
     if bench {
+        let _ = ShowWindow(hwnd, SW_SHOW);
         let result = run_bench();
         let _ = DestroyWindow(hwnd);
         APP.with(|cell| cell.borrow_mut().take());
         player.quit();
         return result;
+    }
+    if let Err(e) = crate::widget::start() {
+        crate::diag::event("ui", format!("Não foi possível criar o controle da barra: {e}"));
+    }
+    if open {
+        show();
     }
     let mut message = MSG::default();
     while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -394,6 +425,68 @@ unsafe fn open(client: Client, bench: bool) -> Result<()> {
     APP.with(|cell| cell.borrow_mut().take());
     player.quit();
     Ok(())
+}
+
+/// Opens the panel above the widget (or brings it forward), like RadioAtlas.qml openWindow.
+pub fn show() {
+    with_app(|app| app.open_window());
+    unsafe { flush() };
+}
+
+/// The widget's left click. A click that itself took focus from the panel (closing it by
+/// deactivation a moment ago) leaves it closed, so clicking the widget always toggles.
+pub fn toggle() {
+    if visible() {
+        with_app(|app| app.hide_window());
+        unsafe { flush() };
+    } else if with_app(|app| app.closed_at.is_none_or(|t| t.elapsed() >= REOPEN_GUARD)) {
+        show();
+    }
+}
+
+/// The bar's middle click: tune a random station without opening the panel; the widget shows
+/// its name.
+pub fn random() {
+    with_app(|app| {
+        let effects = app.atlas.tune_random();
+        app.scroll = 0.0;
+        app.run_effects(effects);
+    });
+    unsafe { flush() };
+}
+
+pub fn visible() -> bool {
+    with_app(|app| unsafe { IsWindowVisible(app.hwnd).as_bool() && !IsIconic(app.hwnd).as_bool() })
+}
+
+/// The player as the taskbar shows it.
+pub fn bar_state() -> Option<crate::bar::State> {
+    with_app(|app| Some(app.bar_state()))
+}
+
+/// The bar's right click (BarWidget.qml): stop what plays, resume what was stopped, or replay
+/// the last station heard.
+pub fn stop_or_resume() {
+    with_app(|app| app.stop_or_resume());
+    unsafe { flush() };
+}
+
+/// The bar's wheel: volume in steps of 5.
+pub fn bar_volume(step: i32) {
+    with_app(|app| app.change_volume(step));
+}
+
+pub fn copy_text(text: &str) -> bool {
+    with_app(|app| unsafe { copy_to_clipboard(app.hwnd, text).is_ok() })
+}
+
+/// Ends the app: saves a pending volume and destroys the window, which ends the message loop.
+pub fn quit() {
+    with_app(|app| {
+        app.flush_volume();
+        app.deferred.push(Deferred::Destroy);
+    });
+    unsafe { flush() };
 }
 
 /// The spike's synthetic grid (docs/spikes/globe.md §4), so timings compare across phases.
@@ -476,6 +569,23 @@ unsafe fn flush() {
                         r.bottom - r.top,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
+                }
+                Deferred::Show(rect) => {
+                    let hwnd = HWND(with_app(|app| app.hwnd.0 as isize) as _);
+                    if let Some(r) = rect {
+                        let _ =
+                            SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER);
+                    }
+                    // A minimized window comes back too.
+                    let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = SetFocus(hwnd);
+                }
+                Deferred::Hide => {
+                    let _ = ShowWindow(HWND(with_app(|app| app.hwnd.0 as isize) as _), SW_HIDE);
+                }
+                Deferred::Destroy => {
+                    let _ = DestroyWindow(HWND(with_app(|app| app.hwnd.0 as isize) as _));
                 }
             }
         }
@@ -683,6 +793,9 @@ impl App {
     }
 
     fn schedule_expansion(&self, delay: u32) {
+        if !self.opened {
+            return;
+        }
         unsafe {
             SetTimer(self.hwnd, TIMER_EXPAND, delay.max(500), None);
         }
@@ -692,9 +805,10 @@ impl App {
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_EXPAND);
         }
-        if !self.atlas.can_expand() {
+        if !self.opened || self.expanding || !self.atlas.can_expand() {
             return;
         }
+        self.expanding = true;
         let (client, tx, hwnd) = (self.client.clone(), self.tx.clone(), self.hwnd.0 as isize);
         std::thread::spawn(move || {
             let _ = tx.send(Done::Expand(client.world_more()));
@@ -737,6 +851,9 @@ impl App {
         while let Ok(done) = self.rx.try_recv() {
             match done {
                 Done::Fetch(request, result) => {
+                    if let Err(e) = &result {
+                        crate::diag::event("catalog", e);
+                    }
                     let world = request == Request::World && result.is_ok();
                     let effects = self.atlas.fetch_done(request, result);
                     if world {
@@ -744,7 +861,10 @@ impl App {
                     }
                     self.run_effects(effects);
                 }
+                // A page that lands after close is dropped, like the original's closed check.
+                Done::Expand(_) if !self.opened => self.expanding = false,
                 Done::Expand(result) => {
+                    self.expanding = false;
                     if let Some(delay) = self.atlas.expansion_done(result) {
                         self.schedule_expansion(delay);
                     }
@@ -850,12 +970,95 @@ impl App {
             }
             self.reveal_selection();
         }
+        if !status.error.is_empty() && status.error != self.status.error {
+            crate::diag::event("player", &status.error);
+        }
         self.status = status;
         self.request_logo();
         if self.track_visible() != track_before {
             self.relayout();
         }
         self.sync_globe();
+        crate::widget::refresh();
+    }
+
+    // ---- open, close and the taskbar ----
+
+    /// RadioAtlas.qml openWindow: reload saved stations, fetch the catalog if there is none
+    /// yet, restart the catalog growth.
+    fn open_window(&mut self) {
+        self.opened = true;
+        self.opened_at = Instant::now();
+        self.deferred.push(Deferred::Show(Some(unsafe { panel_rect() })));
+        if let Some(store) = &self.store {
+            match store.load() {
+                Ok(state) => {
+                    self.atlas.apply_state(state);
+                    if self.atlas.local_error == "Não foi possível carregar as estações salvas" {
+                        self.atlas.local_error.clear();
+                    }
+                }
+                Err(_) => self.atlas.local_error = "Não foi possível carregar as estações salvas".into(),
+            }
+        }
+        self.atlas.fetch_error.clear();
+        if self.atlas.world.is_empty() {
+            let effects = self.atlas.show_world(true);
+            self.scroll = 0.0;
+            self.run_effects(effects);
+        }
+        self.atlas.reset_expansion();
+        self.schedule_expansion(800);
+        self.focus_catcher();
+    }
+
+    /// RadioAtlas.qml close: hide the menu, stop the globe and the catalog growth. Fetches and
+    /// playback go on. The graphics device is released while hidden.
+    fn hide_window(&mut self) {
+        self.opened = false;
+        self.menu_open = false;
+        self.tooltip = false;
+        self.hover = Hit::None;
+        self.globe.hidden();
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_EXPAND);
+            let _ = KillTimer(self.hwnd, TIMER_TOOLTIP);
+            let _ = KillTimer(self.hwnd, TIMER_FOREGROUND);
+        }
+        self.target = None;
+        self.brush = None;
+        self.logo_bitmap = None;
+        self.painter.reset();
+        self.deferred.push(Deferred::Hide);
+    }
+
+    fn bar_state(&self) -> crate::bar::State {
+        let s = &self.status;
+        let name = s.station.as_ref().map(|st| st.name.clone()).unwrap_or_default();
+        crate::bar::State {
+            running: s.running,
+            stopped: s.stopped,
+            paused: s.paused,
+            muted: s.muted,
+            volume: self.volume,
+            loaded: s.loaded,
+            title: if s.title.is_empty() { name.clone() } else { s.title.clone() },
+            name,
+            error: s.error.clone(),
+        }
+    }
+
+    fn stop_or_resume(&mut self) {
+        let s = self.player.status();
+        if s.running && !s.stopped {
+            self.stop();
+        } else if s.running {
+            self.player_error.clear();
+            self.player.toggle();
+        } else if !self.atlas.recent.is_empty() {
+            // The original's "resume": the last station heard, with the history as the queue.
+            self.run_effects(vec![Effect::Play(self.atlas.recent.clone(), 0)]);
+        }
     }
 
     fn request_logo(&mut self) {
@@ -1061,7 +1264,7 @@ impl App {
 
     fn hit(&self, x: f32, y: f32) -> Hit {
         let l = &self.layout;
-        if self.menu_open && !self.help {
+        if self.menu_open {
             let (menu, list) = self.menu_layout();
             if menu.contains(x, y) {
                 if list.contains(x, y) {
@@ -1073,24 +1276,10 @@ impl App {
                 return Hit::Menu;
             }
         }
-        for (rect, hit) in
-            [(l.search, Hit::Search), (l.random, Hit::Random), (l.help, Hit::Help), (l.close, Hit::Close)]
-        {
+        for (rect, hit) in [(l.search, Hit::Search), (l.random, Hit::Random)] {
             if rect.contains(x, y) {
                 return hit;
             }
-        }
-        if l.header.contains(x, y) {
-            return Hit::Caption;
-        }
-        if self.help {
-            return Hit::HelpPane;
-        }
-        if l.zoom_in.contains(x, y) {
-            return Hit::ZoomIn;
-        }
-        if l.zoom_out.contains(x, y) {
-            return Hit::ZoomOut;
         }
         if l.globe.contains(x, y) {
             return Hit::Globe;
@@ -1136,12 +1325,8 @@ impl App {
     fn tooltip_text(&self, hit: Hit) -> Option<String> {
         let favorite = |uuid: &str| self.atlas.is_favorite(uuid);
         Some(match hit {
+            Hit::Search => "Buscar estação, país ou gênero (/)".into(),
             Hit::Random => "Sintonizar ao acaso (R)".into(),
-            Hit::Help if self.help => "Ocultar controles (?)".into(),
-            Hit::Help => "Mostrar controles (?)".into(),
-            Hit::Close => "Fechar".into(),
-            Hit::ZoomIn => "Aproximar".into(),
-            Hit::ZoomOut => "Afastar".into(),
             Hit::RowFavorite(i) => {
                 let uuid = self.atlas.display().get(i).map_or("", |s| s.uuid.as_str());
                 if favorite(uuid) { "Remover favorito" } else { "Adicionar favorito" }.into()
@@ -1160,7 +1345,7 @@ impl App {
             Hit::Previous => "Estação anterior".into(),
             Hit::PlayPause if self.status.running && !self.status.error.is_empty() => "Tentar de novo".into(),
             Hit::PlayPause if self.status.running && !self.status.paused && !self.status.stopped => "Pausar".into(),
-            Hit::PlayPause => "Tocar".into(),
+            Hit::PlayPause => "Tocar (Espaço)".into(),
             Hit::Next => "Próxima estação".into(),
             Hit::Stop => "Parar".into(),
             Hit::Mute if self.status.muted => "Ativar som".into(),
@@ -1176,20 +1361,11 @@ impl App {
     // ---- actions ----
 
     fn activate(&mut self, hit: Hit) {
-        let now = Instant::now();
         match hit {
             Hit::Search => self.focus_search(),
             Hit::Random => {
                 let effects = self.atlas.tune_random();
                 self.run_effects(effects);
-            }
-            Hit::Help => self.toggle_help(),
-            Hit::Close => self.dismiss(),
-            Hit::ZoomIn => {
-                self.globe.zoom_in(now);
-            }
-            Hit::ZoomOut => {
-                self.globe.zoom_out(now);
             }
             Hit::Tab(0) => {
                 let effects = self.atlas.show_world(true);
@@ -1236,21 +1412,9 @@ impl App {
         self.invalidate();
     }
 
-    fn toggle_help(&mut self) {
-        self.help = !self.help;
-        self.help_scroll = 0.0;
-        self.menu_open = false;
-        if self.help {
-            self.globe.hidden();
-        }
-        self.invalidate();
-    }
-
-    /// Escape or the close button. Until the taskbar widget exists (F5) closing quits.
+    /// Escape: hide; the app stays in the taskbar (RadioAtlas.qml dismiss).
     fn dismiss(&mut self) {
-        unsafe {
-            let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-        }
+        self.hide_window();
     }
 
     fn focus_search(&mut self) {
@@ -1271,13 +1435,12 @@ impl App {
 
     fn move_focus(&mut self, back: bool) {
         let current = self.focus.unwrap_or(Hit::None);
-        let mut index = FOCUS_ORDER.iter().position(|&h| h == current).unwrap_or(9);
+        let mut index = FOCUS_ORDER.iter().position(|&h| h == current).unwrap_or(5);
         loop {
             index = (index + if back { FOCUS_ORDER.len() - 1 } else { 1 }) % FOCUS_ORDER.len();
             let hit = FOCUS_ORDER[index];
-            let skip = (self.help && !matches!(hit, Hit::Search | Hit::Random | Hit::Help | Hit::Close))
-                || (hit == Hit::PlayingFavorite
-                    && !(self.status.running && self.status.station.as_ref().is_some_and(|s| !s.uuid.is_empty())));
+            let skip = hit == Hit::PlayingFavorite
+                && !(self.status.running && self.status.station.as_ref().is_some_and(|s| !s.uuid.is_empty()));
             if !skip {
                 break;
             }
@@ -1335,18 +1498,6 @@ impl App {
             self.move_focus(shift);
             return true;
         }
-        if self.help {
-            if vk == VK_ESCAPE {
-                self.toggle_help();
-                return true;
-            }
-            if let Some(hit @ (Hit::Random | Hit::Help | Hit::Close)) = self.focus {
-                if vk == VK_RETURN || vk == VK_SPACE {
-                    self.activate(hit);
-                }
-            }
-            return true;
-        }
         // A focused control takes Enter/Space (and arrows, for the slider).
         if let Some(hit) = self.focus.filter(|h| !matches!(h, Hit::OutputRow(_))) {
             match vk {
@@ -1382,14 +1533,7 @@ impl App {
     }
 
     fn char(&mut self, c: char) {
-        if self.help {
-            if c == '?' {
-                self.toggle_help();
-            }
-            return;
-        }
         match c {
-            '?' => self.toggle_help(),
             '/' => self.focus_search(),
             'r' | 'R' => {
                 let effects = self.atlas.tune_random();
@@ -1411,8 +1555,11 @@ impl App {
     fn edit_key(&mut self, vk: VIRTUAL_KEY) -> bool {
         match vk {
             VK_ESCAPE => {
-                if self.edit_text().is_empty() {
-                    self.focus_catcher();
+                if self.menu_open {
+                    self.menu_open = false;
+                    self.invalidate();
+                } else if self.edit_text().is_empty() {
+                    self.dismiss();
                 } else {
                     unsafe {
                         let _ = KillTimer(self.hwnd, TIMER_SEARCH);
@@ -1593,7 +1740,7 @@ impl App {
                     self.mouse_move(x, y);
                 }
             }
-            Hit::None | Hit::Caption | Hit::Menu | Hit::HelpPane => self.drag = Drag::None,
+            Hit::None | Hit::Menu => self.drag = Drag::None,
             hit => {
                 self.press_key = self.hit_key(hit);
                 self.drag = Drag::Press(hit);
@@ -1632,7 +1779,6 @@ impl App {
                 let max = (self.menu_rows() as f32 * layout::OUTPUT_ROW - list.h).max(0.0);
                 self.menu_scroll = (self.menu_scroll - delta as f32 / 120.0 * 48.0).clamp(0.0, max);
             }
-            Hit::HelpPane => self.help_scroll = (self.help_scroll - delta as f32 / 120.0 * 48.0).max(0.0),
             _ if self.layout.list.contains(x, y) => {
                 let max = self.layout.max_scroll(self.atlas.display().len());
                 self.scroll = (self.scroll - delta as f32 / 120.0 * 3.0 * 32.0).clamp(0.0, max);
@@ -1650,9 +1796,7 @@ impl App {
                 Cursor::Pointing => IDC_HAND,
                 Cursor::Closed => IDC_SIZEALL,
             },
-            Hit::None | Hit::Caption | Hit::Menu | Hit::HelpPane | Hit::Scrollbar => IDC_ARROW,
-            Hit::ZoomIn if !self.globe.can_zoom_in() => IDC_ARROW,
-            Hit::ZoomOut if !self.globe.can_zoom_out() => IDC_ARROW,
+            Hit::None | Hit::Menu | Hit::Scrollbar => IDC_ARROW,
             _ => IDC_HAND,
         }
     }
@@ -1703,17 +1847,15 @@ impl App {
         let c = Canvas { target, brush: &brush, fonts: &fonts };
         unsafe { target.Clear(Some(&color(t.background, 1.0))) };
         self.paint_header(&c);
-        if self.help {
-            self.paint_help(&c);
-        } else {
-            self.paint_map(&c, target)?;
-            self.paint_sidebar(&c, target)?;
-            if self.menu_open {
-                self.paint_menu(&c);
-            }
+        self.paint_map(&c, target)?;
+        self.paint_sidebar(&c, target)?;
+        if self.menu_open {
+            self.paint_menu(&c);
         }
         self.paint_focus(&c);
         self.paint_tooltip(&c);
+        // The panel's edge (RadioAtlas.qml card border: faint, 1 px).
+        c.outline(Rect::new(0.0, 0.0, self.layout.width, self.layout.height), 8.0, t.foreground, 0.12, 1.0);
         Ok(())
     }
 
@@ -1731,7 +1873,6 @@ impl App {
 
     fn paint_header(&self, c: &Canvas) {
         let (l, t) = (&self.layout, &self.theme);
-        c.text(l.title, "RADIO ATLAS", &c.fonts.heading, t.foreground, 1.0, Align::Left);
         let focused = self.focus == Some(Hit::Search);
         c.round(l.search, 4.0, t.control_fill(), 1.0);
         let (border, alpha) = if focused {
@@ -1743,17 +1884,15 @@ impl App {
         };
         c.outline(l.search, 4.0, border, alpha, 1.0);
         self.button(c, l.random, Hit::Random, glyph::SHUFFLE, t.foreground, true);
-        if self.hot(Hit::Help) || self.help {
-            c.round(l.help, 4.0, if self.help { t.selected_fill() } else { t.hover_fill() }, 1.0);
-        }
-        c.text(l.help, "?", &c.fonts.body_bold, t.foreground, 1.0, Align::Centre);
-        self.button(c, l.close, Hit::Close, glyph::CLOSE, t.foreground, true);
         c.fill(Rect::new(0.0, l.header.bottom() - 1.0, l.width, 1.0), t.foreground, 0.12);
     }
 
     fn paint_map(&mut self, c: &Canvas, target: &ID2D1RenderTarget) -> Result<()> {
         let t = self.theme;
         let l = self.layout.clone();
+        if l.map.h <= 0.0 {
+            return Ok(());
+        }
         c.fill(l.map, t.map_background(), 1.0);
         c.push_clip(l.globe);
         unsafe {
@@ -1766,26 +1905,17 @@ impl App {
         c.pop_clip();
         painted?;
 
-        // Zoom controls: two 34 px buttons and a divider (RadioAtlas.qml:1734-1821).
-        let zoom = Rect::new(l.zoom_in.x, l.zoom_in.y, l.zoom_in.w, l.zoom_out.bottom() - l.zoom_in.y);
-        c.round(zoom, 4.0, t.background, 0.92);
-        c.outline(zoom, 4.0, t.foreground, 0.12, 1.0);
-        c.fill(Rect::new(zoom.x + 6.0, l.zoom_in.bottom(), zoom.w - 12.0, 1.0), t.foreground, 0.12);
-        let (can_in, can_out) = (self.globe.can_zoom_in(), self.globe.can_zoom_out());
-        self.button(c, l.zoom_in, Hit::ZoomIn, glyph::ADD, t.foreground, can_in);
-        self.button(c, l.zoom_out, Hit::ZoomOut, glyph::REMOVE, t.foreground, can_out);
-
         let error = self.atlas.error();
         let (hint, rgb, alpha) = if !error.is_empty() {
             (error.to_owned(), t.urgent, 1.0)
         } else if !self.atlas.active_country().1.is_empty() {
             (format!("{} · clique em outro país para navegar", self.atlas.active_country().1), t.foreground, 0.56)
         } else {
-            ("Arraste ou gire · roda para zoom · clique num sinal ou país".into(), t.foreground, 0.56)
+            ("Arraste · roda para zoom · clique num sinal ou país".into(), t.foreground, 0.56)
         };
         c.text(l.hint, &hint, &c.fonts.caption, rgb, alpha, Align::Left);
         c.text(l.count, &self.signal_text(), &c.fonts.caption, t.foreground, 0.56, Align::Right);
-        c.fill(Rect::new(l.sidebar.x - 1.0, l.body.y, 1.0, l.body.h), t.foreground, 0.12);
+        c.fill(Rect::new(0.0, l.map.bottom() - 1.0, l.width, 1.0), t.foreground, 0.12);
         Ok(())
     }
 
@@ -1806,9 +1936,16 @@ impl App {
             let alpha = if i == active { 1.0 } else { 0.72 };
             c.text(r, label, &c.fonts.caption, t.foreground, alpha, Align::Centre);
         }
+        // Without the globe, its catalog error moves beside the tabs.
+        let error = self.atlas.error();
+        if l.map.h <= 0.0 && !error.is_empty() {
+            let x = l.tabs[2].right() + layout::EDGE;
+            let r = Rect::new(x, l.tabs_bar.y, (l.width - layout::EDGE - x).max(0.0), l.tabs_bar.h);
+            c.text(r, error, &c.fonts.caption, t.urgent, 1.0, Align::Right);
+        }
         let marker = l.tabs[active];
         c.fill(Rect::new(marker.x, l.tabs_bar.bottom() - 2.0, marker.w, 2.0), t.accent, 1.0);
-        c.fill(Rect::new(l.sidebar.x, l.tabs_bar.bottom() - 1.0, l.sidebar.w, 1.0), t.foreground, 0.12);
+        c.fill(Rect::new(0.0, l.tabs_bar.bottom() - 1.0, l.width, 1.0), t.foreground, 0.12);
 
         // Station list, only the visible rows.
         let rows = self.atlas.display();
@@ -2044,83 +2181,10 @@ impl App {
         }
     }
 
-    fn paint_help(&mut self, c: &Canvas) {
-        let t = self.theme;
-        let body = self.layout.body;
-        const KEYBOARD: [(&str, &str); 10] = [
-            ("/", "Buscar"),
-            ("↑ / ↓", "Selecionar estação"),
-            ("ENTER", "Tocar a estação selecionada"),
-            ("ESPAÇO", "Tocar ou pausar"),
-            ("R", "Sintonizar ao acaso"),
-            ("F", "Favoritar a estação selecionada"),
-            ("M", "Silenciar ou ativar o som"),
-            ("+ / -", "Mudar o volume"),
-            ("ESC", "Voltar, limpar ou fechar"),
-            ("?", "Mostrar ou ocultar controles"),
-        ];
-        const MOUSE: [(&str, &str); 9] = [
-            ("ARRASTAR / GIRAR", "Girar o globo"),
-            ("RODA NO GLOBO", "Zoom"),
-            ("CLIQUE NUM SINAL", "Tocar a estação"),
-            ("CLIQUE NUM PAÍS", "Ver as estações do país"),
-            ("BARRA: ESQUERDO", "Abrir ou fechar"),
-            ("BARRA: MEIO", "Sintonizar ao acaso"),
-            ("BARRA: DIREITO", "Parar ou retomar"),
-            ("RODA NA BARRA", "Mudar o volume"),
-            ("ALTO-FALANTE", "Escolher a saída de áudio"),
-        ];
-        let pad = 24.0;
-        let width = (body.w - pad * 2.0).min(920.0);
-        let two = width >= 640.0;
-        let section_h = |rows: usize| 36.0 + rows as f32 * 38.0;
-        let grid_h = if two {
-            section_h(KEYBOARD.len().max(MOUSE.len()))
-        } else {
-            section_h(KEYBOARD.len()) + 24.0 + section_h(MOUSE.len())
-        };
-        let content_h = 28.0 + 24.0 + grid_h;
-        let max_scroll = (content_h + pad * 2.0 - body.h).max(0.0);
-        self.help_scroll = self.help_scroll.min(max_scroll);
-        let x = body.x + (body.w - width) / 2.0;
-        let y = body.y + pad.max((body.h - content_h) / 2.0) - self.help_scroll;
-        c.push_clip(body);
-        c.text(Rect::new(x, y, width, 28.0), "CONTROLES", &c.fonts.heading, t.foreground, 1.0, Align::Left);
-        let column_w = if two { (width - 72.0) / 2.0 } else { width };
-        let section = |sx: f32, sy: f32, title: &str, rows: &[(&str, &str)]| {
-            c.text(Rect::new(sx, sy, column_w, 36.0), title, &c.fonts.caption_bold, t.foreground, 0.56, Align::Left);
-            for (i, (input, action)) in rows.iter().enumerate() {
-                let ry = sy + 36.0 + i as f32 * 38.0;
-                c.text(Rect::new(sx, ry, 124.0, 38.0), input, &c.fonts.caption_bold, t.accent, 1.0, Align::Left);
-                c.text(
-                    Rect::new(sx + 132.0, ry, column_w - 132.0, 38.0),
-                    action,
-                    &c.fonts.body,
-                    t.foreground,
-                    1.0,
-                    Align::Left,
-                );
-                c.fill(Rect::new(sx, ry + 37.0, column_w, 1.0), t.foreground, 0.12);
-            }
-        };
-        let grid_y = y + 28.0 + 24.0;
-        section(x, grid_y, "TECLADO", &KEYBOARD);
-        if two {
-            section(x + column_w + 72.0, grid_y, "MOUSE E BARRA", &MOUSE);
-        } else {
-            section(x, grid_y + section_h(KEYBOARD.len()) + 24.0, "MOUSE E BARRA", &MOUSE);
-        }
-        c.pop_clip();
-    }
-
     fn focus_rect(&self, hit: Hit) -> Option<Rect> {
         let l = &self.layout;
         Some(match hit {
             Hit::Random => l.random,
-            Hit::Help => l.help,
-            Hit::Close => l.close,
-            Hit::ZoomIn => l.zoom_in,
-            Hit::ZoomOut => l.zoom_out,
             Hit::Tab(i) => l.tabs[i].inset(2.0, layout::EDGE),
             Hit::PlayingFavorite => l.playing_favorite,
             Hit::Previous => l.previous,
@@ -2226,9 +2290,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             PostQuitMessage(0);
             return LRESULT(0);
         }
-        WM_NCCALCSIZE if wparam.0 != 0 => return LRESULT(0),
         WM_DPICHANGED => {
-            let suggested = *(lparam.0 as *const RECT);
+            // Moving to another monitor: keep the panel anchored to the widget at the new DPI.
             with_app(|app| {
                 app.dpi = (wparam.0 & 0xffff) as f32;
                 if let Some(target) = &app.target {
@@ -2236,13 +2299,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 }
                 app.globe.set_drag_threshold(GetSystemMetrics(SM_CXDRAG) as f64 * 96.0 / app.dpi as f64);
             });
+            let r = panel_rect();
             let _ = SetWindowPos(
                 hwnd,
                 None,
-                suggested.left,
-                suggested.top,
-                suggested.right - suggested.left,
-                suggested.bottom - suggested.top,
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             with_app(|app| app.relayout());
@@ -2280,42 +2344,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                     app.relayout();
                 }
             }
-            WM_GETMINMAXINFO => {
-                let info = &mut *(lparam.0 as *mut MINMAXINFO);
-                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let _ = GetMonitorInfoW(monitor, &mut mi);
-                let scale = app.dpi / 96.0;
-                let work = mi.rcWork;
-                let preferred = layout::preferred_size(
-                    (work.right - work.left) as f32 / scale,
-                    (work.bottom - work.top) as f32 / scale,
-                );
-                let (mw, mh) = layout::minimum_size(preferred);
-                info.ptMinTrackSize = POINT { x: (mw * scale) as i32, y: (mh * scale) as i32 };
+            // The panel closes when it loses activation (a click elsewhere), except right after
+            // opening, when the taskbar may briefly take the foreground back from the click.
+            WM_ACTIVATE if (wparam.0 & 0xffff) as u32 == WA_INACTIVE => {
+                if app.opened && app.opened_at.elapsed() < OPEN_GRACE && to_taskbar(HWND(lparam.0 as _)) {
+                    SetTimer(hwnd, TIMER_FOREGROUND, 60, None);
+                } else if app.opened {
+                    app.flush_volume();
+                    app.hide_window();
+                    app.closed_at = Some(Instant::now());
+                }
                 return Some(LRESULT(0));
-            }
-            WM_NCHITTEST => {
-                let mut p = POINT { x: (lparam.0 as u16 as i16) as i32, y: ((lparam.0 >> 16) as u16 as i16) as i32 };
-                let _ = ScreenToClient(hwnd, &mut p);
-                let scale = 96.0 / app.dpi;
-                let (x, y) = (p.x as f32 * scale, p.y as f32 * scale);
-                let (w, h) = (app.layout.width, app.layout.height);
-                let (left, right, top, bottom) =
-                    (x < RESIZE_BORDER, x >= w - RESIZE_BORDER, y < RESIZE_BORDER, y >= h - RESIZE_BORDER);
-                let code = match (left, right, top, bottom) {
-                    (true, _, true, _) => HTTOPLEFT,
-                    (_, true, true, _) => HTTOPRIGHT,
-                    (true, _, _, true) => HTBOTTOMLEFT,
-                    (_, true, _, true) => HTBOTTOMRIGHT,
-                    (true, ..) => HTLEFT,
-                    (_, true, ..) => HTRIGHT,
-                    (_, _, true, _) => HTTOP,
-                    (.., true) => HTBOTTOM,
-                    _ if app.hit(x, y) == Hit::Caption => HTCAPTION,
-                    _ => HTCLIENT,
-                };
-                return Some(LRESULT(code as isize));
             }
             WM_SETCURSOR if (lparam.0 & 0xffff) as u32 == HTCLIENT => {
                 let _ = SetCursor(LoadCursorW(None, app.cursor()).unwrap_or_default());
@@ -2323,8 +2362,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             WM_STATUS => app.on_status(),
             WM_CLOSE => {
+                // Alt+F4 hides like Escape; quitting goes through quit().
                 app.flush_volume();
-                return None;
+                app.hide_window();
             }
             WM_DONE => app.drain(),
             WM_TIMER => match wparam.0 {
@@ -2350,6 +2390,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                     app.invalidate();
                 }
                 TIMER_COUNTRY => app.check_country_cache(),
+                TIMER_FOREGROUND => {
+                    let _ = KillTimer(hwnd, TIMER_FOREGROUND);
+                    // Already back in front (keep the focused control), or another app took
+                    // the foreground since the taskbar did.
+                    let foreground = GetForegroundWindow();
+                    if app.opened && foreground != hwnd {
+                        if to_taskbar(foreground) {
+                            app.deferred.push(Deferred::Show(None));
+                        } else {
+                            app.flush_volume();
+                            app.hide_window();
+                            app.closed_at = Some(Instant::now());
+                        }
+                    }
+                }
                 _ => {}
             },
             WM_COMMAND if (wparam.0 >> 16) as u32 == EN_CHANGE => app.edit_changed(),

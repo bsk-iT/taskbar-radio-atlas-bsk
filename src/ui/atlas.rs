@@ -398,7 +398,7 @@ impl Atlas {
                 self.fetch_error = if self.display().is_empty() {
                     "Radio Browser indisponível. Tente de novo em instantes.".into()
                 } else {
-                    "Mostrando estações em cache · Radio Browser indisponível".into()
+                    "Radio Browser indisponível · mostrando estações em cache".into()
                 };
                 return Vec::new();
             }
@@ -574,7 +574,7 @@ mod tests {
         atlas.world = vec![station("a", "US")];
         atlas.show_world(true);
         atlas.fetch_done(Request::World, Err("down".into()));
-        assert_eq!(atlas.error(), "Mostrando estações em cache · Radio Browser indisponível");
+        assert_eq!(atlas.error(), "Radio Browser indisponível · mostrando estações em cache");
         assert_eq!(atlas.display().len(), 1);
         atlas.search("zzz");
         atlas.fetch_done(Request::Search("zzz".into()), Err("down".into()));

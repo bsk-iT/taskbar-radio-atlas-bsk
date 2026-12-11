@@ -1,10 +1,10 @@
 # taskbar-radio-atlas-bsk
 
-Rádios ao vivo do mundo inteiro num globo giratório, para abrir pela barra de tarefas do Windows 11. Port nativo em Rust do [omarchy-radio-atlas](https://github.com/AksharP5/omarchy-radio-atlas) (Linux/Quickshell).
+Rádios ao vivo do mundo inteiro, direto da barra de tarefas do Windows 11: um widget na barra e um painel compacto com globo giratório, busca e player. Port nativo em Rust do [omarchy-radio-atlas](https://github.com/AksharP5/omarchy-radio-atlas) (Linux/Quickshell).
 
-> **Em desenvolvimento.** Núcleo, player, globo e janela estão prontos e testados. O widget da barra e a primeira release ainda não existem: por enquanto, abra o executável direto e feche a janela para sair.
+> **Em desenvolvimento.** Núcleo, player, globo, painel e widget da barra estão prontos e testados. Falta a primeira release.
 
-- **Leve:** um executável portátil (~1,2 MB), sem runtime, sem instalador.
+- **Leve:** um executável portátil (~1,3 MB), sem runtime, sem instalador. Na barra, antes de abrir o painel, usa ~4 MB de memória privada; depois da primeira abertura, ~64 MB (catálogo e Direct3D ficam carregados).
 - **Sem administrador:** só APIs do próprio Windows (Direct2D, Media Foundation, WASAPI).
 - **Rede mínima:** fala apenas com a API do [Radio Browser](https://www.radio-browser.info/), com os servidores da rádio escolhida e com o endereço do logo dela (playlists e redirecionamentos podem apontar outros hosts). Endereços que não são públicos (faixas privadas, loopback, link-local) são recusados; a única exceção é `198.18.0.0/15`, liberada com `"allowFakeIp": true` no `state.json` para proxies de IP falso.
 
@@ -15,13 +15,25 @@ Rádios ao vivo do mundo inteiro num globo giratório, para abrir pela barra de 
 | Núcleo | API do Radio Browser, mapa embutido, estado salvo | pronto |
 | Player | MP3, AAC/AAC+, Ogg Opus e Vorbis; títulos ICY; volume, saída de áudio, teclas de mídia | pronto |
 | Globo | Direct2D com inércia, zoom de 0,72× a 24×, pouso na estação mais próxima, temas claro e escuro | pronto |
-| Janela | busca, abas Mundo/Favoritos/Recentes, lista, player, logo da estação, saída de áudio, ajuda, atalhos, tema e cor de destaque do Windows | pronto |
-| Barra | widget na barra de tarefas | próxima |
-| Publicação | testes finais e release | depois |
+| Painel | globo compacto, busca, abas Mundo/Favoritos/Recentes, lista, player, logo da estação, saída de áudio, atalhos, tema e cor de destaque do Windows | pronto |
+| Barra | widget com equalizador e nome da rádio, bandeja como alternativa, iniciar com o Windows, diagnóstico | pronto |
+| Publicação | testes finais e release | próxima |
 
 ## Uso
 
-Abra `taskbar-radio-atlas-bsk.exe`. Arraste o globo para girar, use a roda para o zoom e clique num sinal para tocar ou num país para ver as rádios dele. `?` mostra todos os atalhos.
+Abra `taskbar-radio-atlas-bsk.exe`. Um equalizador aparece na barra de tarefas, ao lado da área de notificação, com o nome da rádio quando algo toca. As barras se movem enquanto toca (mesmo no mudo), ficam paradas ao conectar, quando pausado e baixas quando parado. A versão release ativa **Iniciar com o Windows** por padrão; desative no menu se preferir.
+
+| Na barra | Ação |
+|---|---|
+| Clique esquerdo | Abre ou fecha o painel |
+| Clique do meio | Sintoniza uma rádio ao acaso, sem abrir o painel |
+| Clique direito | Para ou retoma |
+| Roda | Volume (de 5 em 5) |
+| `Shift` + clique direito | Menu: abrir o painel, aleatório, parar/retomar, barra ou bandeja, iniciar com o Windows, copiar diagnóstico, sair |
+
+Se a barra estiver na vertical ou o widget não puder ser criado, o app usa um ícone na bandeja: clique esquerdo abre ou fecha o painel, do meio sintoniza ao acaso e direito mostra o menu.
+
+O painel abre colado na barra, junto ao widget (acima dele, ou abaixo se a barra estiver no topo), e fecha ao clicar fora ou com `Esc`. Nele, arraste o globo para girar, use a roda para o zoom e clique num sinal para tocar ou num país para ver as rádios dele. Atalhos de teclado:
 
 | Tecla | Ação |
 |---|---|
@@ -31,19 +43,25 @@ Abra `taskbar-radio-atlas-bsk.exe`. Arraste o globo para girar, use a roda para 
 | `R` | Sintonizar ao acaso |
 | `F` | Favoritar a estação selecionada |
 | `M`, `+` / `-` | Silenciar, volume |
-| `Esc` | Voltar, limpar a busca ou fechar |
+| `Tab` / `Shift` + `Tab` | Mover o foco |
+| `Esc` | Fechar o menu de saída, se aberto; senão, com texto na busca focada, limpar o texto; senão, fechar o painel |
 
 ## Linha de comando
 
 ```text
+taskbar-radio-atlas-bsk.exe --startup    inicia na barra sem abrir o painel
+taskbar-radio-atlas-bsk.exe --quit       fecha a instância aberta
 taskbar-radio-atlas-bsk.exe --list world | random | country <CC> | search <texto>
 taskbar-radio-atlas-bsk.exe --state
 taskbar-radio-atlas-bsk.exe --bench
 ```
 
+- Abrir o executável de novo com o app já rodando só abre o painel.
 - `--list` mostra estações no console.
-- `--state` mostra o estado salvo em `%LOCALAPPDATA%\taskbar-radio-atlas-bsk\state.json`.
-- `--bench` mede o tempo de desenho da janela com 5.000 sinais sintéticos.
+- `--state` mostra um resumo do estado salvo em `%LOCALAPPDATA%\taskbar-radio-atlas-bsk\state.json` (favoritos, recentes, volume, saída).
+- `--bench` mede o tempo de desenho do painel com 5.000 sinais sintéticos.
+
+O diagnóstico fica em `%LOCALAPPDATA%\taskbar-radio-atlas-bsk\diagnostics.log` (menu **Copiar diagnóstico**).
 
 ## Compilar
 

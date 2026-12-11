@@ -2,13 +2,26 @@ taskbar-radio-atlas-bsk
 Copyright (c) 2026 bsk-iT
 Licensed under the MIT License (see LICENSE).
 
-This program is a Windows port of the following MIT-licensed work and contains
-design, behaviour and constants derived from it.
+This program is a Windows port of the first MIT-licensed work below and contains
+design, behaviour and constants derived from it. Its taskbar widget code
+(src/widget.rs, src/bar.rs, src/diag.rs, src/settings.rs) is adapted from the
+other two.
 
 ------------------------------------------------------------------------
 omarchy-radio-atlas v0.2.0 (globe, player, station lists and UI design)
 https://github.com/AksharP5/omarchy-radio-atlas
 Copyright (c) 2026 Akshar Patel
+
+taskbar-system-bsk (taskbar widget placement, tray fallback, settings, diagnostics)
+https://github.com/bsk-iT/taskbar-system-bsk
+Copyright (c) 2026 bsk-iT
+
+windows-taskbar-battery (taskbar widget window, rendering, settings and
+diagnostics base, via taskbar-system-bsk)
+https://github.com/renanleonel/windows-taskbar-battery
+Copyright (c) 2026 Renan Leonel
+
+Each of the above is distributed under the following license:
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
