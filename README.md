@@ -2,9 +2,13 @@
 
 Rádios ao vivo do mundo inteiro, direto da barra de tarefas do Windows 11: um widget na barra e um painel compacto com globo giratório, busca e player. Port nativo em Rust do [omarchy-radio-atlas](https://github.com/AksharP5/omarchy-radio-atlas) (Linux/Quickshell).
 
-> **Em desenvolvimento.** Núcleo, player, globo, painel e widget da barra estão prontos e testados. Falta a primeira release.
+<p align="center">
+  <img src="docs/screenshots/painel.png" alt="Painel do Radio Atlas: busca, globo com os sinais das rádios, abas Mundo, Favoritos e Recentes, lista de estações e player" width="420">
+</p>
 
-- **Leve:** um executável portátil (~1,3 MB), sem runtime, sem instalador. Na barra, antes de abrir o painel, usa ~4 MB de memória privada; depois da primeira abertura, ~64 MB (catálogo e Direct3D ficam carregados).
+**Baixar:** o `taskbar-radio-atlas-bsk.exe` fica em [Releases](https://github.com/bsk-iT/taskbar-radio-atlas-bsk/releases). Não precisa instalar.
+
+- **Leve:** um executável portátil (~1,3 MB), sem runtime, sem instalador. Na barra, antes de abrir o painel, usa ~4 MB de memória privada (~8 MB tocando); depois da primeira abertura, ~64 MB (catálogo e Direct3D ficam carregados). Tocando com o painel fechado, a CPU fica abaixo de 1% de um núcleo.
 - **Sem administrador:** só APIs do próprio Windows (Direct2D, Media Foundation, WASAPI).
 - **Rede mínima:** fala apenas com a API do [Radio Browser](https://www.radio-browser.info/), com os servidores da rádio escolhida e com o endereço do logo dela (playlists e redirecionamentos podem apontar outros hosts). Endereços que não são públicos (faixas privadas, loopback, link-local) são recusados; a única exceção é `198.18.0.0/15`, liberada com `"allowFakeIp": true` no `state.json` para proxies de IP falso.
 
@@ -17,7 +21,6 @@ Rádios ao vivo do mundo inteiro, direto da barra de tarefas do Windows 11: um w
 | Globo | Direct2D com inércia, zoom de 0,72× a 24×, pouso na estação mais próxima, temas claro e escuro | pronto |
 | Painel | globo compacto, busca, abas Mundo/Favoritos/Recentes, lista, player, logo da estação, saída de áudio, atalhos, tema e cor de destaque do Windows | pronto |
 | Barra | widget com equalizador e nome da rádio, bandeja como alternativa, iniciar com o Windows, diagnóstico | pronto |
-| Publicação | testes finais e release | próxima |
 
 ## Uso
 
