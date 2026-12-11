@@ -1,3 +1,5 @@
 /target
 # Upstream project kept locally as the porting reference; not part of this repository.
 /fork/
+# Release downloads kept next to the sources.
+/*.exe
