@@ -2,9 +2,13 @@
 
 Rádios ao vivo do mundo inteiro, direto da barra de tarefas do Windows 11: um widget na barra e um painel compacto com globo giratório, busca e player. Port nativo em Rust do [omarchy-radio-atlas](https://github.com/AksharP5/omarchy-radio-atlas) (Linux/Quickshell).
 
+<p align="center"><strong>Português</strong> · <a href="README.en.md">English</a></p>
+
 <p align="center">
   <img src="docs/screenshots/painel.png" alt="Painel do Radio Atlas: busca, globo com os sinais das rádios, abas Mundo, Favoritos e Recentes, lista de estações e player" width="420">
 </p>
+
+---
 
 **Baixar:** o `taskbar-radio-atlas-bsk.exe` fica em [Releases](https://github.com/bsk-iT/taskbar-radio-atlas-bsk/releases). Não precisa instalar.
 
@@ -12,15 +16,15 @@ Rádios ao vivo do mundo inteiro, direto da barra de tarefas do Windows 11: um w
 - **Sem administrador:** só APIs do próprio Windows (Direct2D, Media Foundation, WASAPI).
 - **Rede mínima:** fala apenas com a API do [Radio Browser](https://www.radio-browser.info/), com os servidores da rádio escolhida e com o endereço do logo dela (playlists e redirecionamentos podem apontar outros hosts). Endereços que não são públicos (faixas privadas, loopback, link-local) são recusados; a única exceção é `198.18.0.0/15`, liberada com `"allowFakeIp": true` no `state.json` para proxies de IP falso.
 
-## Estado
+## Recursos
 
-| Fase | Conteúdo | Situação |
-|---|---|---|
-| Núcleo | API do Radio Browser, mapa embutido, estado salvo | pronto |
-| Player | MP3, AAC/AAC+, Ogg Opus e Vorbis; títulos ICY; volume, saída de áudio, teclas de mídia | pronto |
-| Globo | Direct2D com inércia, zoom de 0,72× a 24×, pouso na estação mais próxima, temas claro e escuro | pronto |
-| Painel | globo compacto, busca, abas Mundo/Favoritos/Recentes, lista, player, logo da estação, saída de áudio, atalhos, tema e cor de destaque do Windows | pronto |
-| Barra | widget com equalizador e nome da rádio, bandeja como alternativa, iniciar com o Windows, diagnóstico | pronto |
+| Parte | Conteúdo |
+|---|---|
+| Núcleo | API do Radio Browser, mapa embutido, estado salvo |
+| Player | MP3, AAC/AAC+, Ogg Opus e Vorbis; títulos ICY; volume, saída de áudio, teclas de mídia |
+| Globo | Direct2D com inércia, zoom de 0,72× a 24×, pouso na estação mais próxima, temas claro e escuro |
+| Painel | globo compacto, busca, abas Mundo/Favoritos/Recentes, lista, player, logo da estação, saída de áudio, atalhos, tema e cor de destaque do Windows |
+| Barra | widget com equalizador e nome da rádio, bandeja como alternativa, iniciar com o Windows, diagnóstico |
 
 ## Uso
 
@@ -76,4 +80,6 @@ cargo build --release
 
 ## Licença
 
-[MIT](LICENSE). Avisos de terceiros, incluindo o projeto original, em [NOTICE](NOTICE).
+[MIT](LICENSE).
+
+Avisos de terceiros, incluindo o projeto original, em [NOTICE](NOTICE).
