@@ -1,4 +1,5 @@
-//! Window colours (docs/spec/ui.md §6) from the Windows app theme and accent colour.
+//! Window colours: the BSK themes (obsidian-bright dark, bsk-claro light) chosen by the
+//! taskbar's light/dark setting, like the other BSK taskbar apps.
 
 use windows::core::w;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -13,31 +14,43 @@ pub struct Theme {
     pub accent: u32,
     pub urgent: u32,
     pub favorite: u32,
+    /// Diagonal gradient of the header lettering.
+    pub logo: &'static [u32],
 }
 
 impl Theme {
-    pub fn new(light: bool, accent: u32) -> Self {
+    /// Design guide tokens: background = Bg, foreground = Text, accent = Accent,
+    /// urgent = Error, favorite = Warning.
+    pub fn new(light: bool) -> Self {
         if light {
-            Self { light, background: 0xf3f3f3, foreground: 0x1b1b1b, accent, urgent: 0xc42b1c, favorite: 0x8a6100 }
+            Self {
+                light,
+                background: 0xfcfcfc,
+                foreground: 0x1a1a1a,
+                accent: 0x6b4fd8,
+                urgent: 0xc4314b,
+                favorite: 0x8a5d00,
+                logo: &[0x9d7aff, 0x6b4fd8, 0x5a3fc0, 0x3d2a8a],
+            }
         } else {
             Self {
                 light,
-                background: 0x16161b,
-                foreground: 0xd8d8de,
-                // Windows' own dark-mode accents are lighter shades; dark accents vanish on black.
-                accent: mix(accent, 0xffffff, 0.3),
-                urgent: 0xff7b72,
-                favorite: 0xf2c94c,
+                background: 0x1e1e1e,
+                foreground: 0xe8e8ec,
+                accent: 0x9d7aff,
+                urgent: 0xff5570,
+                favorite: 0xffc942,
+                logo: &[0xf5f5f7, 0xb599ff, 0x9d7aff, 0x7c5cd6, 0x4c3a8a],
             }
         }
     }
 
-    /// The current Windows settings: app light/dark mode and the accent colour.
+    /// The taskbar's light/dark setting (it can differ from the apps' one).
     pub fn system() -> Self {
         let light =
-            read_dword(w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("AppsUseLightTheme"))
-                .is_none_or(|v| v != 0);
-        Self::new(light, system_accent())
+            read_dword(w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("SystemUsesLightTheme"))
+                == Some(1);
+        Self::new(light)
     }
 
     pub fn globe(&self) -> GlobeTheme {
@@ -68,12 +81,11 @@ impl Theme {
     }
 }
 
-/// The Windows accent colour as 0xRRGGBB.
-pub fn system_accent() -> u32 {
-    // DWM stores it as 0xAABBGGRR.
-    read_dword(w!(r"Software\Microsoft\Windows\DWM"), w!("AccentColor"))
-        .map(|abgr| ((abgr & 0xff) << 16) | (abgr & 0xff00) | ((abgr >> 16) & 0xff))
-        .unwrap_or(0x0078d4)
+/// Linear interpolation between evenly spaced stops (the lettering's gradient).
+pub fn gradient(stops: &[u32], t: f64) -> u32 {
+    let pos = t.clamp(0.0, 1.0) * (stops.len() - 1) as f64;
+    let i = (pos as usize).min(stops.len() - 2);
+    mix(stops[i], stops[i + 1], pos - i as f64)
 }
 
 /// `a` moved `t` of the way to `b`, per channel.
@@ -111,5 +123,14 @@ mod tests {
         assert_eq!(mix(0x000000, 0xffffff, 0.5), 0x808080);
         assert_eq!(mix(0x102030, 0x102030, 0.7), 0x102030);
         assert_eq!(mix(0xff0000, 0x0000ff, 1.0), 0x0000ff);
+    }
+
+    #[test]
+    fn gradient_hits_its_stops() {
+        let stops = [0x000000, 0xff8040, 0xffffff];
+        assert_eq!(gradient(&stops, 0.0), 0x000000);
+        assert_eq!(gradient(&stops, 0.5), 0xff8040);
+        assert_eq!(gradient(&stops, 1.0), 0xffffff);
+        assert_eq!(gradient(&stops, 0.25), 0x804020);
     }
 }

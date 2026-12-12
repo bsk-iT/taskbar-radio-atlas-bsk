@@ -22,7 +22,7 @@ use taskbar_radio_atlas_bsk::{
         globe::{Camera, Cursor, Event, Globe},
         globe_paint::{target_properties, GlobePainter},
         layout::{self, Layout, Rect},
-        theme::{mix, Theme},
+        theme::{self, mix, Theme},
     },
 };
 use windows::core::{w, Interface, Result, HSTRING, PCWSTR};
@@ -41,6 +41,7 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETCUEBANNER, EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{SHAppBarMessage, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETTASKBARPOS, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_STATUS: u32 = WM_APP + 1;
@@ -211,7 +212,8 @@ pub fn run(client: Client, bench: bool, open: bool) -> std::result::Result<(), S
     unsafe { start(client, bench, open).map_err(|e| e.to_string()) }
 }
 
-/// The panel rect above the widget (or tray icon), sized for that monitor's DPI and work area.
+/// The panel rect next to the widget (or tray icon), away from the taskbar, sized for that
+/// monitor's DPI and the work area left free by the taskbar.
 unsafe fn panel_rect() -> RECT {
     let anchor = crate::widget::anchor();
     let monitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
@@ -220,16 +222,38 @@ unsafe fn panel_rect() -> RECT {
     let (mut dpi_x, mut dpi_y) = (96, 96);
     let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
     let scale = dpi_x as f32 / 96.0;
-    let work = info.rcWork;
-    let (w, h) = layout::panel_size((work.right - work.left) as f32 / scale, (work.bottom - work.top) as f32 / scale);
+    let anchor = (anchor.left, anchor.top, anchor.right, anchor.bottom);
+    let (free, edge) = free_area(anchor, info.rcWork, info.rcMonitor);
+    let (w, h) = layout::panel_size((free.2 - free.0) as f32 / scale, (free.3 - free.1) as f32 / scale);
     let (pw, ph) = ((w * scale).round() as i32, (h * scale).round() as i32);
-    let (x, y, ph) = layout::panel_position(
-        (anchor.left, anchor.top, anchor.right, anchor.bottom),
-        (pw, ph),
-        (work.left, work.top, work.right, work.bottom),
-        (layout::PANEL_GAP * scale).round() as i32,
-    );
+    // Same integer formula as the tray menu, so both keep the same gap from the taskbar.
+    let gap = layout::PANEL_GAP as i32 * dpi_x as i32 / 96;
+    let (x, y, ph) = layout::panel_position(anchor, (pw, ph), free, edge, gap);
     RECT { left: x, top: y, right: x + pw, bottom: y + ph }
+}
+
+/// Work area minus this monitor's taskbar, and the taskbar's edge. Falls back to the whole work
+/// area and the anchor's half when the system does not report the bar on this monitor.
+unsafe fn free_area(anchor: layout::Bounds, work: RECT, monitor: RECT) -> (layout::Bounds, layout::Edge) {
+    let work = (work.left, work.top, work.right, work.bottom);
+    let mut bar = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
+    let reported = SHAppBarMessage(ABM_GETTASKBARPOS, &mut bar) != 0;
+    let rc = bar.rc;
+    let on_monitor = reported
+        && rc.left < monitor.right
+        && rc.right > monitor.left
+        && rc.top < monitor.bottom
+        && rc.bottom > monitor.top;
+    if !on_monitor {
+        return (work, layout::guess_edge(anchor, work));
+    }
+    let edge = match bar.uEdge {
+        ABE_TOP => layout::Edge::Top,
+        ABE_LEFT => layout::Edge::Left,
+        ABE_RIGHT => layout::Edge::Right,
+        _ => layout::Edge::Bottom,
+    };
+    (layout::free_area(work, (rc.left, rc.top, rc.right, rc.bottom), edge), edge)
 }
 
 /// The window taking activation is the taskbar (or unknown): the opening click itself, not a
@@ -1873,6 +1897,25 @@ impl App {
 
     fn paint_header(&self, c: &Canvas) {
         let (l, t) = (&self.layout, &self.theme);
+        // Equalizer mark (the widget's own icon) in the accent, then the lettering with the
+        // theme's diagonal gradient.
+        let m = l.mark;
+        let bar_w = m.w / 7.0;
+        for (i, level) in [0.55f32, 1.0, 0.7, 0.4].iter().enumerate() {
+            let h = m.h * level;
+            c.round(Rect::new(m.x + bar_w * i as f32 * 2.0, m.bottom() - h, bar_w, h), 1.0, t.accent, 1.0);
+        }
+        let (cols, rows) = (layout::LOGO_ROWS[0].len(), layout::LOGO_ROWS.len());
+        for (row, line) in layout::LOGO_ROWS.iter().enumerate() {
+            for (col, cell) in line.bytes().enumerate() {
+                if cell == b'X' {
+                    let shade = (col as f64 / (cols - 1) as f64 + row as f64 / (rows - 1) as f64) / 2.0;
+                    let px = layout::LOGO_PIXEL;
+                    let r = Rect::new(l.title.x + col as f32 * px, l.title.y + row as f32 * px, px, px);
+                    c.fill(r, theme::gradient(t.logo, shade), 1.0);
+                }
+            }
+        }
         let focused = self.focus == Some(Hit::Search);
         c.round(l.search, 4.0, t.control_fill(), 1.0);
         let (border, alpha) = if focused {

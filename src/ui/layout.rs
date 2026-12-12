@@ -47,9 +47,20 @@ impl Rect {
 
 /// The panel above the taskbar widget, in DIPs (brief: vertical, like taskbar-system-bsk's).
 pub const PANEL_W: f32 = 420.0;
-pub const PANEL_H: f32 = 640.0;
-/// Space between the panel and the taskbar.
-pub const PANEL_GAP: f32 = 8.0;
+/// 640 plus the lettering row, so the globe and list keep their size.
+pub const PANEL_H: f32 = 676.0;
+/// Space between the panel and the taskbar, the same as the tray menu's.
+pub const PANEL_GAP: f32 = 12.0;
+/// Header lettering: pixel size and rows ("BSK RADIO", the technique of bsk-tools-iT's logo).
+pub const LOGO_PIXEL: f32 = 6.0;
+pub const LOGO_ROWS: [&str; 5] = [
+    "XX. XXX X.X   XX. XXX XX. X XXX",
+    "X.X X.. X.X   X.X X.X X.X X X.X",
+    "XX. XXX XX.   XX. XXX X.X X X.X",
+    "X.X ..X X.X   X.X X.X X.X X X.X",
+    "XX. XXX X.X   X.X X.X XX. X XXX",
+];
+const TITLE_H: f32 = LOGO_PIXEL * 5.0;
 /// Shortest globe worth drawing.
 const MAP_MIN: f32 = 120.0;
 
@@ -58,21 +69,59 @@ pub fn panel_size(work_w: f32, work_h: f32) -> (f32, f32) {
     (PANEL_W.min(work_w - PANEL_GAP * 2.0).max(1.0), PANEL_H.min(work_h - PANEL_GAP * 2.0).max(1.0))
 }
 
-/// Left, top and height of a panel of `size` right-aligned to `anchor` (left, top, right,
-/// bottom): above a widget in the lower half of the work area (left, top, right, bottom),
-/// below one in the upper half, so an auto-hidden top taskbar is not covered either. The
-/// height shrinks to the space between the widget and the far edge of the work area.
-pub fn panel_position(
-    anchor: (i32, i32, i32, i32),
-    size: (i32, i32),
-    work: (i32, i32, i32, i32),
-    gap: i32,
-) -> (i32, i32, i32) {
-    let x = (anchor.2 - size.0).clamp(work.0, (work.2 - size.0).max(work.0));
-    let below = anchor.1 + anchor.3 < work.1 + work.3;
-    let (low, high) = if below { (anchor.3.max(work.1) + gap, work.3) } else { (work.1, anchor.1.min(work.3) - gap) };
-    let height = size.1.min(high - low).max(1);
-    (x, if below { low } else { high - height }, height)
+/// (left, top, right, bottom) in screen pixels.
+pub type Bounds = (i32, i32, i32, i32);
+
+/// Screen edge of the taskbar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+/// Taskbar edge when the system does not report it: the half of the work area the anchor is in.
+pub fn guess_edge(anchor: Bounds, work: Bounds) -> Edge {
+    if anchor.1 + anchor.3 < work.1 + work.3 {
+        Edge::Top
+    } else {
+        Edge::Bottom
+    }
+}
+
+/// Work area with the taskbar cut out on its edge: an auto-hidden taskbar lies inside the work
+/// area, and a panel placed only by the widget would cover the rest of the bar.
+pub fn free_area(work: Bounds, bar: Bounds, edge: Edge) -> Bounds {
+    let (mut l, mut t, mut r, mut b) = work;
+    match edge {
+        Edge::Top => t = t.max(bar.3),
+        Edge::Bottom => b = b.min(bar.1),
+        Edge::Left => l = l.max(bar.2),
+        Edge::Right => r = r.min(bar.0),
+    }
+    (l, t, r, b)
+}
+
+/// Left, top and height of a panel of `size` like the system flyouts: `gap` away from the
+/// taskbar and the screen edges, growing away from the bar (down from a top bar, up from a
+/// bottom one), aligned to `anchor` on the other axis. The height shrinks to fit `free`.
+pub fn panel_position(anchor: Bounds, size: (i32, i32), free: Bounds, edge: Edge, gap: i32) -> (i32, i32, i32) {
+    let height = size.1.min(free.3 - free.1 - 2 * gap).max(1);
+    let (x_min, y_min) = (free.0 + gap, free.1 + gap);
+    let x_max = (free.2 - size.0 - gap).max(x_min);
+    let y_max = (free.3 - height - gap).max(y_min);
+    let x = match edge {
+        Edge::Left => x_min,
+        Edge::Right => x_max,
+        _ => anchor.2 - size.0,
+    };
+    let y = match edge {
+        Edge::Top => y_min,
+        Edge::Bottom => y_max,
+        _ => anchor.3 - height,
+    };
+    (x.clamp(x_min, x_max), y.clamp(y_min, y_max), height)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -80,6 +129,9 @@ pub struct Layout {
     pub width: f32,
     pub height: f32,
     pub header: Rect,
+    /// The equalizer mark and the lettering.
+    pub mark: Rect,
+    pub title: Rect,
     pub search: Rect,
     pub random: Rect,
     /// Everything under the header (the output menu may rise over the globe).
@@ -107,14 +159,18 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Top to bottom: search and random, the compact globe, tabs, list, player.
+    /// Top to bottom: lettering, search and random, the compact globe, tabs, list, player.
     /// `tab_widths` are the measured tab label widths; `track` says whether a track line shows.
     pub fn new(width: f32, height: f32, tab_widths: [f32; 3], count_width: f32, track: bool) -> Self {
         let mut l = Layout { width, height, ..Default::default() };
-        let header_h = CONTROL + EDGE * 2.0;
+        let header_h = EDGE + TITLE_H + SM + CONTROL + EDGE;
         l.header = Rect::new(0.0, 0.0, width, header_h);
-        l.random = Rect::new(width - EDGE - CONTROL, EDGE, CONTROL, CONTROL);
-        l.search = Rect::new(EDGE, EDGE, (l.random.x - XS - EDGE).max(0.0), CONTROL);
+        l.mark = Rect::new(EDGE + XS, EDGE, TITLE_H, TITLE_H);
+        let title_w = LOGO_ROWS[0].len() as f32 * LOGO_PIXEL;
+        l.title = Rect::new(l.mark.right() + MD, EDGE, title_w, TITLE_H);
+        let row = EDGE + TITLE_H + SM;
+        l.random = Rect::new(width - EDGE - CONTROL, row, CONTROL, CONTROL);
+        l.search = Rect::new(EDGE, row, (l.random.x - XS - EDGE).max(0.0), CONTROL);
         l.body = Rect::new(0.0, header_h, width, (height - header_h).max(0.0));
 
         // Player panel (RadioAtlas.qml:2120-2275), pinned to the bottom.
@@ -131,7 +187,8 @@ impl Layout {
         let tabs_h = CONTROL + EDGE * 2.0;
         let room = (l.player.y - header_h - tabs_h).max(0.0);
         // Too short to be usable, the globe and its captions go and the list keeps the space.
-        let map_h = (height * 0.36).clamp(160.0, 260.0).min((room - ROW * 2.0).max(0.0));
+        // The lettering row is left out of the share, so the globe keeps the size it had before.
+        let map_h = ((height - TITLE_H - SM) * 0.36).clamp(160.0, 260.0).min((room - ROW * 2.0).max(0.0));
         let map_h = if map_h < MAP_MIN { 0.0 } else { map_h };
         l.map = Rect::new(0.0, header_h, width, map_h);
         if map_h > 0.0 {
@@ -208,21 +265,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn panel_fits_the_work_area_and_sits_above_the_widget() {
-        assert_eq!(panel_size(1920.0, 1032.0), (420.0, 640.0));
-        assert_eq!(panel_size(1280.0, 560.0), (420.0, 544.0));
-        // Right edge on the widget's right, bottom 8 px above a bottom taskbar.
+    fn panel_fits_the_work_area_and_opens_away_from_the_taskbar() {
+        assert_eq!(panel_size(1920.0, 1032.0), (420.0, 676.0));
+        assert_eq!(panel_size(1280.0, 560.0), (420.0, 536.0));
+        let size = (420, 676);
+        // Bottom taskbar: right edge on the widget's right, bottom 12 px above the bar.
         let widget = (1700, 1032, 1800, 1080);
-        assert_eq!(panel_position(widget, (420, 640), (0, 0, 1920, 1032), 8), (1380, 384, 640));
-        // A taskbar at the top: the panel opens 8 px below it.
-        assert_eq!(panel_position((1700, 0, 1800, 48), (420, 640), (0, 48, 1920, 1080), 8), (1380, 56, 640));
-        // A widget near the left edge or a short screen keeps the panel on screen.
-        assert_eq!(panel_position((0, 1032, 100, 1080), (420, 640), (0, 0, 1920, 1032), 8), (0, 384, 640));
-        assert_eq!(panel_position(widget, (420, 640), (0, 0, 1920, 600), 8), (1380, 0, 592));
-        // An auto-hidden top taskbar leaves the work area at y 0: still below it, shortened so
-        // it never covers the taskbar.
-        assert_eq!(panel_position((1700, 0, 1800, 48), (420, 640), (0, 0, 1920, 1080), 8), (1380, 56, 640));
-        assert_eq!(panel_position((1700, 0, 1800, 48), (420, 640), (0, 0, 1920, 640), 8), (1380, 56, 584));
+        let free = free_area((0, 0, 1920, 1032), (0, 1032, 1920, 1080), Edge::Bottom);
+        assert_eq!(panel_position(widget, size, free, Edge::Bottom, 12), (1380, 344, 676));
+        // Top taskbar: 12 px below it.
+        let free = free_area((0, 48, 1920, 1080), (0, 0, 1920, 48), Edge::Top);
+        assert_eq!(panel_position((1700, 0, 1800, 48), size, free, Edge::Top, 12), (1380, 60, 676));
+        // A widget near the left edge keeps the gap from the screen edge.
+        let free = (0, 0, 1920, 1032);
+        assert_eq!(panel_position((0, 1032, 100, 1080), size, free, Edge::Bottom, 12).0, 12);
+        // A short screen shrinks the panel, gap kept on both sides.
+        assert_eq!(panel_position(widget, size, (0, 0, 1920, 600), Edge::Bottom, 12), (1380, 12, 576));
+        // Auto-hidden bottom taskbar inside the work area, widget inside the bar: never covered.
+        let free = free_area((0, 0, 1920, 1080), (0, 1032, 1920, 1080), Edge::Bottom);
+        let (_, y, h) = panel_position((1700, 1038, 1724, 1074), size, free, Edge::Bottom, 12);
+        assert_eq!(y + h, 1020);
+        // Left and right taskbars: beside them.
+        let free = free_area((0, 0, 1920, 1080), (0, 0, 48, 1080), Edge::Left);
+        assert_eq!(panel_position((10, 900, 38, 930), size, free, Edge::Left, 12), (60, 254, 676));
+        let free = free_area((0, 0, 1920, 1080), (1872, 0, 1920, 1080), Edge::Right);
+        assert_eq!(panel_position((1880, 900, 1910, 930), size, free, Edge::Right, 12).0 + 420, 1860);
+        assert_eq!(guess_edge((1700, 0, 1800, 48), (0, 0, 1920, 1080)), Edge::Top);
+    }
+
+    #[test]
+    fn lettering_row_keeps_the_globe_and_list_sizes() {
+        // 640 without the row: globe 230.4, list = whatever was left; the row adds exactly 36.
+        let l = Layout::new(420.0, 676.0, [40.0, 60.0, 50.0], 70.0, false);
+        assert!((l.map.h - 640.0 * 0.36).abs() < 0.01);
+        assert_eq!(l.header.h, CONTROL + EDGE * 2.0 + TITLE_H + SM);
+    }
+
+    #[test]
+    fn lettering_rows_align_and_fit_the_header() {
+        assert!(LOGO_ROWS.iter().all(|row| row.len() == LOGO_ROWS[0].len()));
+        let l = Layout::new(420.0, 676.0, [40.0, 60.0, 50.0], 70.0, false);
+        assert!(l.title.right() <= l.random.right() && l.title.bottom() < l.search.y);
+        assert_eq!(l.search.bottom() + EDGE, l.header.bottom());
     }
 
     #[test]

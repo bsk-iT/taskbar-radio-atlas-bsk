@@ -10,9 +10,9 @@ use std::cell::RefCell;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::*;
@@ -22,7 +22,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::{bar, diag, settings, window};
-use taskbar_radio_atlas_bsk::ui::theme::{system_accent, Theme};
+use taskbar_radio_atlas_bsk::ui::theme::Theme;
 
 pub const CONTROLLER_CLASS: PCWSTR = w!("TaskbarRadioAtlasBskController");
 const WIDGET_CLASS: PCWSTR = w!("TaskbarRadioAtlasBskWidget");
@@ -276,7 +276,7 @@ unsafe fn tool_info(widget: HWND, owner: HWND, text: *mut u16) -> TTTOOLINFOW {
 fn colors(state: &bar::State) -> (u32, u32) {
     let light = settings::light_taskbar();
     let text = if light { 0x1b1b1b } else { 0xffffff };
-    let icon = if state.active() { Theme::new(light, system_accent()).accent } else { text };
+    let icon = if state.active() { Theme::new(light).accent } else { text };
     (icon, text)
 }
 
@@ -367,7 +367,7 @@ unsafe fn place() {
     let others = foreign_widgets(&children, widget, (rect.right - rect.left) / 3);
     follow_neighbours(&children, widget);
     let margin = 4 * dpi as i32 / 96;
-    let right = free_right(right, &others, width + margin);
+    let right = ordered_right(right, OWN_RANK, &others, width + margin);
     if right - rect.left - width - margin < 0 {
         // No free span left of the other widgets: drawing anyway would cover one of them.
         with(|b| b.failed_widget = true);
@@ -475,9 +475,11 @@ unsafe fn follow_neighbours(children: &[HWND], own: HWND) {
 }
 
 /// Screen-x spans of other apps' layered children of the taskbar (battery widgets, network
-/// meters...), which sit next to the notification area exactly where we do.
-unsafe fn foreign_widgets(children: &[HWND], own: HWND, max_width: i32) -> Vec<(i32, i32)> {
+/// meters...), which sit next to the notification area exactly where we do, and each one's
+/// rank in PEERS when it is a BSK widget.
+unsafe fn foreign_widgets(children: &[HWND], own: HWND, max_width: i32) -> Vec<(i32, i32, Option<usize>)> {
     let mut spans = Vec::new();
+    let mut class = [0u16; 64];
     for &child in children {
         let mut r = RECT::default();
         if child != own
@@ -487,10 +489,37 @@ unsafe fn foreign_widgets(children: &[HWND], own: HWND, max_width: i32) -> Vec<(
             && r.right > r.left
             && r.right - r.left <= max_width
         {
-            spans.push((r.left, r.right));
+            let len = GetClassNameW(child, &mut class).max(0) as usize;
+            let name = String::from_utf16_lossy(&class[..len]);
+            spans.push((r.left, r.right, PEERS.iter().position(|p| *p == name)));
         }
     }
     spans
+}
+
+/// BSK widgets that share the slot next to the notification area, in a fixed order from it
+/// (ordered_right). taskbar-system-bsk keeps the same list.
+const PEERS: [&str; 2] = ["TaskbarSystemBskWidget", "TaskbarRadioAtlasBskWidget"];
+const OWN_RANK: usize = 1;
+
+/// Right edge for our widget. Widgets that change width (a station name, a faster network
+/// rate) used to race for the first free slot next to the notification area and swap places.
+/// BSK widgets now keep a fixed order: one ranked nearer the notification area always bounds
+/// us (we go left of it, even if it is momentarily on our left), one ranked farther is left
+/// alone (it moves left of us). Other apps' widgets are avoided first-fit, as before.
+fn ordered_right(mut right: i32, own_rank: usize, others: &[(i32, i32, Option<usize>)], span: i32) -> i32 {
+    let mut avoid = Vec::with_capacity(others.len());
+    for &(left, end, rank) in others {
+        match rank {
+            Some(rank) if rank > own_rank => {}
+            Some(_) => {
+                right = right.min(left);
+                avoid.push((left, end));
+            }
+            None => avoid.push((left, end)),
+        }
+    }
+    free_right(right, &avoid, span)
 }
 
 /// Moves left from the notification area until the `span` pixels we need overlap no other
@@ -585,6 +614,61 @@ unsafe fn menu_item(menu: HMENU, id: usize, text: &str, checked: bool) {
     let _ = AppendMenuW(menu, flags, id, &HSTRING::from(text));
 }
 
+/// Popup menus follow the taskbar theme, like the system's own tray menus. Win32 menus have no
+/// public dark mode: uxtheme ordinals 135 (SetPreferredAppMode) and 136 (FlushMenuThemes) are
+/// what Explorer and Notepad++ use. Missing on old builds: the menu then stays light.
+unsafe fn apply_menu_theme(light: bool) {
+    type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
+    type FlushMenuThemes = unsafe extern "system" fn();
+    type Proc = unsafe extern "system" fn() -> isize;
+    // GetModuleHandleW first: LoadLibraryW on every menu would add a reference each time.
+    let Ok(uxtheme) = GetModuleHandleW(w!("uxtheme.dll")).or_else(|_| LoadLibraryW(w!("uxtheme.dll"))) else {
+        return;
+    };
+    let ordinal = |n: usize| GetProcAddress(uxtheme, PCSTR(n as *const u8));
+    let (Some(set_mode), Some(flush)) = (ordinal(135), ordinal(136)) else {
+        return;
+    };
+    const FORCE_DARK: i32 = 2;
+    const FORCE_LIGHT: i32 = 3;
+    std::mem::transmute::<Proc, SetPreferredAppMode>(set_mode)(if light { FORCE_LIGHT } else { FORCE_DARK });
+    std::mem::transmute::<Proc, FlushMenuThemes>(flush)();
+}
+
+/// Where the menu opens: like the system tray flyouts, away from the taskbar edge (down from a
+/// top taskbar, up from a bottom one) with a gap, never over the bar. rcExclude keeps that gap
+/// when Windows has to flip the menu to fit the screen.
+unsafe fn menu_anchor(controller: HWND, point: POINT) -> (i32, i32, TRACK_POPUP_MENU_FLAGS, RECT) {
+    let mut bar = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
+    if SHAppBarMessage(ABM_GETTASKBARPOS, &mut bar) == 0 {
+        let none = RECT { left: point.x, top: point.y, right: point.x, bottom: point.y };
+        return (point.x, point.y, TPM_BOTTOMALIGN | TPM_RIGHTALIGN, none);
+    }
+    // The taskbar's DPI: ABM_GETTASKBARPOS leaves hWnd null, so the handle comes from find_taskbar().
+    let taskbar = find_taskbar();
+    let dpi = GetDpiForWindow(if taskbar.is_invalid() { controller } else { taskbar }).max(96);
+    let gap = 12 * dpi as i32 / 96;
+    let mut exclude = bar.rc;
+    match bar.uEdge {
+        ABE_TOP => {
+            exclude.bottom += gap;
+            (point.x, exclude.bottom, TPM_TOPALIGN | TPM_RIGHTALIGN | TPM_VERTICAL, exclude)
+        }
+        ABE_LEFT => {
+            exclude.right += gap;
+            (exclude.right, point.y, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_HORIZONTAL, exclude)
+        }
+        ABE_RIGHT => {
+            exclude.left -= gap;
+            (exclude.left, point.y, TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_HORIZONTAL, exclude)
+        }
+        _ => {
+            exclude.top -= gap;
+            (point.x, exclude.top, TPM_BOTTOMALIGN | TPM_RIGHTALIGN | TPM_VERTICAL, exclude)
+        }
+    }
+}
+
 unsafe fn show_menu(controller: HWND, point: Option<POINT>) {
     let Ok(menu) = CreatePopupMenu() else { return };
     let state = window::bar_state().unwrap_or_default();
@@ -604,17 +688,12 @@ unsafe fn show_menu(controller: HWND, point: Option<POINT>) {
         let _ = GetCursorPos(&mut p);
         p
     });
+    apply_menu_theme(settings::light_taskbar());
+    let (x, y, align, exclude) = menu_anchor(controller, point);
+    let params = TPMPARAMS { cbSize: size_of::<TPMPARAMS>() as u32, rcExclude: exclude };
     let _ = SetForegroundWindow(controller);
-    let command = TrackPopupMenu(
-        menu,
-        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RIGHTALIGN,
-        point.x,
-        point.y,
-        0,
-        controller,
-        None,
-    )
-    .0 as usize;
+    let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | align;
+    let command = TrackPopupMenuEx(menu, flags.0, x, y, controller, Some(&params)).0 as usize;
     let _ = PostMessageW(controller, WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(menu);
     match command {
@@ -743,6 +822,22 @@ mod tests {
         assert_eq!(free_right(1000, &[(920, 960)], 100), 920);
         assert_eq!(free_right(1000, &[(100, 300)], 100), 1000);
         assert_eq!(free_right(1000, &[], 100), 1000);
+    }
+
+    #[test]
+    fn peers_keep_a_fixed_order() {
+        // The radio (rank 1) always goes left of the system (rank 0), wherever the system is:
+        // when the station name appears, after a redraw grew it over the system, or when the
+        // radio took the slot by the tray first.
+        assert_eq!(ordered_right(1000, OWN_RANK, &[(900, 996, Some(0))], 284), 900);
+        assert_eq!(ordered_right(1000, OWN_RANK, &[(600, 700, Some(0))], 100), 600);
+        // The system keeps the tray slot whatever the radio does.
+        for radio in [(600, 880), (700, 960), (900, 996), (800, 1000)] {
+            assert_eq!(ordered_right(1000, 0, &[(radio.0, radio.1, Some(1))], 100), 1000);
+        }
+        // Other apps' widgets are still avoided first-fit.
+        assert_eq!(ordered_right(1000, 0, &[(950, 1000, None)], 50), 950);
+        assert_eq!(ordered_right(1000, OWN_RANK, &[(950, 1000, None), (850, 946, Some(0))], 50), 850);
     }
 
     #[test]
