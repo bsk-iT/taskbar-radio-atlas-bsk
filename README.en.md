@@ -5,7 +5,7 @@ Live radio from around the world, straight from the Windows 11 taskbar: a taskba
 <p align="center"><a href="README.md">Português</a> · <strong>English</strong></p>
 
 <p align="center">
-  <img src="docs/screenshots/painel.png" alt="Radio Atlas panel: search, globe with the stations' signals, Mundo, Favoritos and Recentes tabs, station list and player" width="420">
+  <img src="docs/screenshots/taskbar-radio-atlas-bsk.png" alt="Radio Atlas panel: search, globe with the stations' signals, Mundo, Favoritos and Recentes tabs, station list and player" width="420">
 </p>
 
 ---
@@ -25,7 +25,7 @@ The interface is in Portuguese.
 | Core | Radio Browser API, built-in map, saved state |
 | Player | MP3, AAC/AAC+, Ogg Opus and Vorbis; ICY titles; volume, audio output, media keys |
 | Globe | Direct2D with inertia, zoom from 0.72× to 24×, landing on the nearest station, light and dark themes |
-| Panel | compact globe, search, Mundo/Favoritos/Recentes tabs, list, player, station logo, audio output, shortcuts, Windows theme and accent color |
+| Panel | BSK RADIO lettering, compact globe, search, Mundo/Favoritos/Recentes tabs, list, player, station logo, audio output, shortcuts, light or dark following the Windows taskbar, in the BSK colors |
 | Taskbar | widget with an equalizer and the station name, tray icon as a fallback, start with Windows, diagnostics |
 
 ## Usage
@@ -42,7 +42,7 @@ Run `taskbar-radio-atlas-bsk.exe`. An equalizer appears in the taskbar, next to 
 
 If the taskbar is vertical or the widget cannot be created, the app uses a tray icon: left click opens or closes the panel, middle click tunes at random and right click shows the menu.
 
-The panel opens against the taskbar, next to the widget (above it, or below if the taskbar is at the top), and closes on an outside click or with `Esc`. In it, drag the globe to spin it, use the wheel to zoom, and click a signal to play it or a country to list its stations. Keyboard shortcuts:
+The panel and the menu open away from the taskbar, next to the widget or the tray icon (above it, below if the taskbar is at the top, or beside it if the taskbar is vertical), and close on an outside click or with `Esc`. In the panel, drag the globe to spin it, use the wheel to zoom, and click a signal to play it or a country to list its stations. Keyboard shortcuts:
 
 | Key | Action |
 |---|---|

@@ -5,7 +5,7 @@ Rádios ao vivo do mundo inteiro, direto da barra de tarefas do Windows 11: um w
 <p align="center"><strong>Português</strong> · <a href="README.en.md">English</a></p>
 
 <p align="center">
-  <img src="docs/screenshots/painel.png" alt="Painel do Radio Atlas: busca, globo com os sinais das rádios, abas Mundo, Favoritos e Recentes, lista de estações e player" width="420">
+  <img src="docs/screenshots/taskbar-radio-atlas-bsk.png" alt="Painel do Radio Atlas: busca, globo com os sinais das rádios, abas Mundo, Favoritos e Recentes, lista de estações e player" width="420">
 </p>
 
 ---
@@ -23,7 +23,7 @@ Rádios ao vivo do mundo inteiro, direto da barra de tarefas do Windows 11: um w
 | Núcleo | API do Radio Browser, mapa embutido, estado salvo |
 | Player | MP3, AAC/AAC+, Ogg Opus e Vorbis; títulos ICY; volume, saída de áudio, teclas de mídia |
 | Globo | Direct2D com inércia, zoom de 0,72× a 24×, pouso na estação mais próxima, temas claro e escuro |
-| Painel | globo compacto, busca, abas Mundo/Favoritos/Recentes, lista, player, logo da estação, saída de áudio, atalhos, tema e cor de destaque do Windows |
+| Painel | letreiro BSK RADIO, globo compacto, busca, abas Mundo/Favoritos/Recentes, lista, player, logo da estação, saída de áudio, atalhos, tema claro ou escuro da barra do Windows nas cores BSK |
 | Barra | widget com equalizador e nome da rádio, bandeja como alternativa, iniciar com o Windows, diagnóstico |
 
 ## Uso
@@ -40,7 +40,7 @@ Abra `taskbar-radio-atlas-bsk.exe`. Um equalizador aparece na barra de tarefas, 
 
 Se a barra estiver na vertical ou o widget não puder ser criado, o app usa um ícone na bandeja: clique esquerdo abre ou fecha o painel, do meio sintoniza ao acaso e direito mostra o menu.
 
-O painel abre colado na barra, junto ao widget (acima dele, ou abaixo se a barra estiver no topo), e fecha ao clicar fora ou com `Esc`. Nele, arraste o globo para girar, use a roda para o zoom e clique num sinal para tocar ou num país para ver as rádios dele. Atalhos de teclado:
+O painel e o menu abrem afastados da barra, junto ao widget ou ao ícone da bandeja (acima, abaixo se a barra estiver no topo, ou ao lado se ela estiver na vertical), e fecham ao clicar fora ou com `Esc`. No painel, arraste o globo para girar, use a roda para o zoom e clique num sinal para tocar ou num país para ver as rádios dele. Atalhos de teclado:
 
 | Tecla | Ação |
 |---|---|
