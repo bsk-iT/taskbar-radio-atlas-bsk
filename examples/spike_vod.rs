@@ -51,11 +51,8 @@ fn run() -> std::result::Result<(), String> {
     let source = args.first().ok_or_else(|| "usage: spike_vod <file|url> [--seek-seconds N]".to_string())?.clone();
     let seek_secs =
         args.windows(2).find(|a| a[0] == "--seek-seconds").and_then(|a| a[1].parse::<u64>().ok()).unwrap_or(5);
-    let path = if source.starts_with("http://") || source.starts_with("https://") {
-        download(&source)?
-    } else {
-        source
-    };
+    let path =
+        if source.starts_with("http://") || source.starts_with("https://") { download(&source)? } else { source };
     let started = Instant::now();
     let _com = unsafe { Com::init().map_err(hr)? };
     let wide = HSTRING::from(&path);
