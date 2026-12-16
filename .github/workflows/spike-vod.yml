@@ -16,6 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: FedericoCarboni/setup-ffmpeg@v3
       - name: Generate 20s MP4 (AAC) and FLAC samples
         shell: pwsh
         run: |
