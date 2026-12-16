@@ -432,7 +432,7 @@ pub fn parse_search_tracks(response: &Value) -> Vec<Track> {
 fn track_from_list_item(item: &Value) -> Option<Track> {
     let video_id = find_string(item, "videoId")?;
     let flex = item.get("flexColumns")?.as_array()?;
-    let title = flex.first().map(|c| runs_text(c)).unwrap_or_default().trim().to_owned();
+    let title = flex.first().map(runs_text).unwrap_or_default().trim().to_owned();
     if title.is_empty() {
         return None;
     }
