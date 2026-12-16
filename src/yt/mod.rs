@@ -348,10 +348,17 @@ fn parse_duration(text: &str) -> Option<u64> {
 fn runs_text(value: &Value) -> String {
     match value {
         Value::Array(items) => items.iter().map(runs_text).collect(),
-        Value::Object(map) => match map.get("runs") {
-            Some(runs) => runs_text(runs),
-            None => map.get("text").and_then(Value::as_str).unwrap_or("").to_owned(),
-        },
+        Value::Object(map) => {
+            if let Some(runs) = map.get("runs") {
+                return runs_text(runs);
+            }
+            if let Some(text) = map.get("text").and_then(Value::as_str) {
+                return text.to_owned();
+            }
+            // Wrapper objects (musicResponsiveListItemFlexColumnRenderer etc.): gather every
+            // text leaf below — inside a flex column that is exactly the column's text.
+            map.values().map(runs_text).collect()
+        }
         _ => String::new(),
     }
 }
