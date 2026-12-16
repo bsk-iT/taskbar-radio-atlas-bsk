@@ -1,8 +1,9 @@
 # Spike F8 — VOD: SourceReader em arquivo finito
 
-> [!warning] Pendente de execução local
-> O CI compila o spike (`clippy --all-targets`), mas a prova é a execução com áudio/arquivo
-> reais num PC com toolchain. Rodar e preencher a tabela de resultados antes de fechar a F8.
+> [!success] Executado no CI (2026-12-16)
+> O workflow temporário `spike-vod.yml` gerou MP4 (AAC) e FLAC de 20 s com ffmpeg no runner
+> `windows-latest` e rodou o spike nos dois: **decode + seek aprovados nos dois formatos**.
+> Workflow removido após a coleta; o spike continua reproduzível localmente com os comandos abaixo.
 
 ## Pergunta
 
@@ -21,14 +22,21 @@ cargo run --example spike_vod -- <url> --seek-seconds 30
 
 Saída esperada: linhas `RESULT`, exit 1 na primeira falha.
 
-## Resultados (preencher ao rodar)
+## Resultados (CI, run 49883120713)
 
 | Teste | Resultado | Evidência |
 |---|---|---|
-| MP4: abrir + decodificar PCM float | pendente | `RESULT decode_start` |
-| MP4: seek p/ frente | pendente | `RESULT seek_forward` |
-| MP4: seek de volta | pendente | `RESULT seek_back` |
-| FLAC: abrir + decodificar | pendente | `RESULT native_subtype/ok` |
+| MP4 (AAC): abrir + decodificar PCM float | ok | open 191 ms; 50 amostras / 204800 bytes; ts 0,000 |
+| MP4: seek p/ frente (5 s) | ok | dreno ts 4,992 → leitura ts 5,016 |
+| MP4: seek de volta (1 s) | ok | leitura ts 1,022 |
+| FLAC: abrir + decodificar | ok | subtype F1AC (FLAC); open 37 ms |
+| FLAC: seek (5 s / 1 s) | ok, impreciso | pousou em 5,561 / 1,561 — granularidade de frame FLAC (~0,5 s) |
+
+## Notas de implementação (aprendidas no spike)
+
+- `SetCurrentPosition` usa `GUID_NULL` (zeros) p/ formato 100 ns; ponteiro nulo crasha o demuxer MP4.
+- O seek pousa na chave de sincronização anterior e entrega uma amostra drenada; o chamador deve descartar amostras pré-seek pelo timestamp.
+- Falta testar na F9: SourceReader sobre URL HTTP do googlevideo (aqui foi arquivo local) e o nosso `IMFByteStream` sobre a rede.
 
 ## Fora deste spike
 
