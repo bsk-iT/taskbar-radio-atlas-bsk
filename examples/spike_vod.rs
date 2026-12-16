@@ -135,7 +135,7 @@ fn read_some(reader: &IMFSourceReader, max: usize) -> std::result::Result<Reads,
             buffer.Lock(&mut data, None, Some(&mut len)).map_err(hr)?;
         }
         out.bytes += len as usize;
-        let _ = buffer.Unlock();
+        let _ = unsafe { buffer.Unlock() };
         out.samples += 1;
     }
     Ok(out)
