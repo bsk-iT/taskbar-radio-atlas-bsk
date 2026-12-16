@@ -17,7 +17,8 @@ const MUSIC_BASE: &str = "https://music.youtube.com/youtubei/v1";
 const YT_BASE: &str = "https://www.youtube.com/youtubei/v1";
 const WEB_REMIX_VERSION: &str = "1.20260707.12.00";
 const WEB_REMIX_CLIENT_ID: &str = "67";
-const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
+const WEB_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
 const HL: &str = "pt-BR";
 const GL: &str = "BR";
 
@@ -59,7 +60,11 @@ pub struct PlayerClient {
 
 impl PlayerClient {
     fn api_base(&self) -> &'static str {
-        if self.origin == Some("https://music.youtube.com") { MUSIC_BASE } else { YT_BASE }
+        if self.origin == Some("https://music.youtube.com") {
+            MUSIC_BASE
+        } else {
+            YT_BASE
+        }
     }
 
     fn context_client(&self, visitor: Option<&str>) -> Value {
@@ -444,13 +449,7 @@ fn track_from_list_item(item: &Value) -> Option<Track> {
             _ => artist_parts.push(part),
         }
     }
-    Some(Track {
-        video_id,
-        title,
-        artist: artist_parts.join(" · "),
-        duration_secs: duration,
-        thumb: thumb_url(item),
-    })
+    Some(Track { video_id, title, artist: artist_parts.join(" · "), duration_secs: duration, thumb: thumb_url(item) })
 }
 
 /// Tracks from a watch-next response (playlist panel rows).
@@ -458,7 +457,9 @@ pub fn parse_next_tracks(response: &Value) -> Vec<Track> {
     fn walk(value: &Value, out: &mut Vec<Track>) {
         match value {
             Value::Object(map) => {
-                if let Some(row) = map.get("playlistPanelVideoRenderer").or_else(|| map.get("playlistPanelVideoWrapperRenderer")) {
+                if let Some(row) =
+                    map.get("playlistPanelVideoRenderer").or_else(|| map.get("playlistPanelVideoWrapperRenderer"))
+                {
                     let target = row.get("playlistPanelVideoRenderer").unwrap_or(row);
                     if let Some(video_id) = target.get("videoId").and_then(Value::as_str) {
                         let title = target.get("title").map(runs_text).unwrap_or_default();
@@ -493,7 +494,13 @@ pub fn parse_next_tracks(response: &Value) -> Vec<Track> {
 
 fn format_score(mime: &str, bitrate_kbps: u64) -> u64 {
     // Opus over AAC at similar rates, then raw bitrate as the tiebreak.
-    let base = if mime.contains("opus") { 300 } else if mime.contains("mp4") { 200 } else { 100 };
+    let base = if mime.contains("opus") {
+        300
+    } else if mime.contains("mp4") {
+        200
+    } else {
+        100
+    };
     base + bitrate_kbps.min(512) / 16
 }
 

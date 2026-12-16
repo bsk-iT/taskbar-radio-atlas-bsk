@@ -404,7 +404,11 @@ fn request(url: &Url, opts: &Options, deadline: Instant, method: &str, body: Opt
     // A caller-supplied User-Agent (Innertube device clients) replaces ours: two UA lines
     // would make the client identity ambiguous to the server.
     if !opts.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("User-Agent")) {
-        write!(stream, "User-Agent: taskbar-radio-atlas-bsk/{} (https://github.com/bsk-iT/taskbar-radio-atlas-bsk)\r\n", env!("CARGO_PKG_VERSION"))?;
+        write!(
+            stream,
+            "User-Agent: taskbar-radio-atlas-bsk/{} (https://github.com/bsk-iT/taskbar-radio-atlas-bsk)\r\n",
+            env!("CARGO_PKG_VERSION")
+        )?;
     }
     write!(stream, "Accept: */*\r\nConnection: close\r\n")?;
     if let Some(body) = body {
