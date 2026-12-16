@@ -24,9 +24,18 @@ fn run() -> Result<(), String> {
     let tracks = taskbar_radio_atlas_bsk::yt::parse_search_tracks(&raw);
     println!("RESULT search_tracks={}", tracks.len());
     if tracks.is_empty() {
-        let keys: Vec<&String> = raw.as_object().map(|m| m.keys().collect()).unwrap_or_default();
-        let head: String = raw.to_string().chars().take(900).collect::<String>().replace('\n', " ");
-        println!("RESULT debug_keys={keys:?} head={head}");
+        let text = raw.to_string();
+        println!(
+            "RESULT debug len={} shelf_hits={} item_hits={} video_hits={}",
+            text.len(),
+            text.matches("musicShelfRenderer").count(),
+            text.matches("musicResponsiveListItemRenderer").count(),
+            text.matches("\"videoId\"").count()
+        );
+        if let Some(idx) = text.find("musicShelfRenderer") {
+            let seg: String = text.chars().skip(idx.saturating_sub(40)).take(700).collect();
+            println!("RESULT debug_segment={seg}");
+        }
     }
     let Some(first) = tracks.first() else {
         return Err("busca sem resultados".into());
