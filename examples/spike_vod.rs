@@ -56,18 +56,12 @@ fn run() -> std::result::Result<(), String> {
     let started = Instant::now();
     let _com = unsafe { Com::init().map_err(hr)? };
     let wide = HSTRING::from(&path);
-    let mut reader: Option<IMFSourceReader> = None;
-    unsafe {
-        MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None, &mut reader).map_err(hr)?;
-    }
-    let reader = reader.ok_or("SourceReader não foi criado")?;
+    let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).map_err(hr)? };
     println!("RESULT open_ms={}", started.elapsed().as_millis());
 
     // Float PCM out, negotiated from the native type's rate/channels.
     let (rate, channels) = unsafe {
-        let mut native: Option<IMFMediaType> = None;
-        reader.GetNativeMediaType(0, 0, &mut native).map_err(hr)?;
-        let native = native.ok_or("sem tipo de mídia nativo")?;
+        let native = reader.GetNativeMediaType(0, 0).map_err(hr)?;
         let rate = native.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).map_err(hr)?;
         let channels = native.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).map_err(hr)?;
         let subtype = native.GetGUID(&MF_MT_SUBTYPE).map_err(hr)?;
@@ -78,7 +72,7 @@ fn run() -> std::result::Result<(), String> {
         out.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate).map_err(hr)?;
         out.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels).map_err(hr)?;
         out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32).map_err(hr)?;
-        reader.SetCurrentMediaType(0, Some(&out)).map_err(hr)?;
+        reader.SetCurrentMediaType(0, None, &out).map_err(hr)?;
         (rate, channels)
     };
 
@@ -121,13 +115,13 @@ struct Reads {
 fn read_some(reader: &IMFSourceReader, max: usize) -> std::result::Result<Reads, String> {
     let mut out = Reads { samples: 0, bytes: 0, first_ts: 0 };
     while out.samples < max {
-        let mut flags = 0u32;
+        let mut flags = MF_SOURCE_READER_FLAG(0);
         let mut ts: i64 = 0;
         let mut sample: Option<IMFSample> = None;
         unsafe {
-            reader.ReadSample(0, 0, None, &mut flags, &mut ts, &mut sample).map_err(hr)?;
+            reader.ReadSample(0, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).map_err(hr)?;
         }
-        if flags & MF_SOURCE_READERF_ENDOFSTREAM != 0 {
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM != MF_SOURCE_READER_FLAG(0) {
             break;
         }
         let Some(sample) = sample else { continue };
@@ -149,7 +143,7 @@ fn read_some(reader: &IMFSourceReader, max: usize) -> std::result::Result<Reads,
 
 fn seek(reader: &IMFSourceReader, seconds: u64) -> std::result::Result<(), String> {
     // SourceReader positions are in 100ns units.
-    let position = windows::Win32::System::Com::PROPVARIANT::from((seconds * 10_000_000) as i64);
+    let position = windows::core::PROPVARIANT::from((seconds * 10_000_000) as i64);
     unsafe {
         reader.SetCurrentPosition(0, Some(&position)).map_err(hr)?;
     }
