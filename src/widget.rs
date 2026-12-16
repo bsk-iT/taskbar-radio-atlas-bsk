@@ -693,7 +693,7 @@ unsafe fn show_menu(controller: HWND, point: Option<POINT>) {
     menu_item(menu, CMD_RECONNECT, "Reconectar se cair", saved_flag(true));
     menu_item(menu, CMD_RECORD, "Gravar stream", saved_flag(false));
     let sleep_label = match window::sleep_left_secs() {
-        Some(s) if s >= 60 => format!("Cancelar timer ({} min)", (s + 59) / 60),
+        Some(s) if s >= 60 => format!("Cancelar timer ({} min)", s.div_ceil(60)),
         Some(s) => format!("Cancelar timer ({s} s)"),
         None => "Dormir em 30 minutos".to_owned(),
     };
