@@ -48,18 +48,6 @@ pub enum Request {
 }
 
 impl Request {
-    fn mode(&self) -> Mode {
-        match self {
-            Self::World => Mode::World,
-            Self::Country(_) => Mode::Country,
-            Self::Search(_) => Mode::Search,
-            Self::Random(_) => Mode::Random,
-            Self::Top => Mode::Trending,
-            Self::Tags => Mode::Tags,
-            Self::Languages => Mode::Languages,
-            Self::ByTag(_) | Self::ByLanguage(_) => Mode::Search,
-        }
-    }
     /// Same action and value (random exclusions are recomputed, so they don't count).
     fn same(&self, other: &Self) -> bool {
         match (self, other) {

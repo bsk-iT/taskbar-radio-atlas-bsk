@@ -72,11 +72,13 @@ pub fn decode(bytes: &[u8], size: u32) -> Result<Logo, String> {
     }
 }
 
+type Bucket = (u64, u64, u64, u64);
+
 /// Dominant opaque colour of a logo, packed `0xRRGGBB` (the theme accent format): quantise to
 /// 4 bits/channel, take the biggest bucket and average it. `None` when nothing is opaque enough.
 pub fn dominant_color(logo: &Logo) -> Option<u32> {
-    let mut buckets: std::collections::HashMap<(u8, u8, u8), (u64, u64, u64, u64)> = std::collections::HashMap::new();
-    for px in logo.pixels.chunks_exact(4) {
+    let mut buckets: std::collections::HashMap<(u8, u8, u8), Bucket> = std::collections::HashMap::new();
+    for px in logo.pixels.as_chunks::<4>().0 {
         let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
         if a < 128 {
             continue;

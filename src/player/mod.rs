@@ -948,7 +948,7 @@ mod tests {
             e.handle(Command::Ended(id, "drop".into()));
             let s = e.status();
             assert!(s.error.contains("Reconectando"), "{s:?}");
-            assert_eq!(s.error.matches(&try_no.to_string()).count() >= 1, true, "{s:?}");
+            assert!(s.error.matches(&try_no.to_string()).count() >= 1, "{s:?}");
             assert!(s.reconnecting);
             e.handle(Command::Retry(gen, None));
             assert!(e.session.is_some() && e.status().error.is_empty());
