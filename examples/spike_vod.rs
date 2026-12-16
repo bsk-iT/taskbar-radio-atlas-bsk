@@ -142,10 +142,10 @@ fn read_some(reader: &IMFSourceReader, max: usize) -> std::result::Result<Reads,
 }
 
 fn seek(reader: &IMFSourceReader, seconds: u64) -> std::result::Result<(), String> {
-    // SourceReader positions are in 100ns units. MF_TIME_FORMAT_100NS_UNIT as a literal GUID
-    // (00000002-0000-0010-8000-00AA00389B71); the constant is not exported by windows 0.58 here.
+    // 100-nanosecond units are indicated by GUID_NULL (all media sources must support it);
+    // a null pointer crashes the MP4 demuxer, so pass the zero GUID by value.
     let position = windows::core::PROPVARIANT::from((seconds * 10_000_000) as i64);
-    let format = windows::core::GUID { data1: 2, data2: 0, data3: 0x10, data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71] };
+    let format = windows::core::GUID::default();
     println!("RESULT seeking_to_s={seconds}");
     unsafe {
         reader.SetCurrentPosition(&format, &position).map_err(hr)?;
