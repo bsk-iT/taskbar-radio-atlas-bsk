@@ -267,8 +267,8 @@ impl Atlas {
     /// User activation of the selected row: browse rows fetch their stations, the rest plays.
     pub fn activate_selected(&mut self) -> Option<Effect> {
         if matches!(self.mode(), Mode::Tags | Mode::Languages) {
-            let row = self.selected_station()?;
-            let (tag, name) = row.uuid.split_once(':')?;
+            let uuid = self.selected_station()?.uuid.clone();
+            let (tag, name) = uuid.split_once(':')?;
             self.search = name.to_owned();
             return self.start_fetch(if tag == "tag" {
                 Request::ByTag(name.to_owned())
