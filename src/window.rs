@@ -14,10 +14,11 @@ use taskbar_radio_atlas_bsk::{
     favicon::{self, Logo},
     model::{self, Station},
     player::{self, Output, Player, Status},
+    scrobble::{self, Listen},
     smtc::{Button, MediaControls},
     state::StateStore,
     ui::{
-        atlas::{Atlas, Effect, Mode, Request},
+        atlas::{browse_station, Atlas, Effect, Mode, Request},
         draw::{color, d2d, glyph, Align, Canvas, Fonts},
         globe::{Camera, Cursor, Event, Globe},
         globe_paint::{target_properties, GlobePainter},
@@ -41,7 +42,9 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETCUEBANNER, EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{SHAppBarMessage, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETTASKBARPOS, APPBARDATA};
+use windows::Win32::UI::Shell::{
+    SHAppBarMessage, ShellExecuteW, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETTASKBARPOS, APPBARDATA,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_STATUS: u32 = WM_APP + 1;
@@ -136,6 +139,14 @@ enum Deferred {
     Destroy,
 }
 
+struct LastTrack {
+    key: String,
+    artist: String,
+    title: String,
+    since: Instant,
+    epoch: u64,
+}
+
 struct App {
     hwnd: HWND,
     edit: HWND,
@@ -189,6 +200,7 @@ struct App {
     copied: bool,
     logo: Option<(String, Logo)>,
     logo_requested: String,
+    last_track: Option<LastTrack>,
     country_stamp: Option<SystemTime>,
     tx: Sender<Done>,
     rx: Receiver<Done>,
@@ -329,14 +341,16 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
 
     let store = StateStore::new().ok();
     let saved = store.as_ref().map(|s| s.load());
-    let (volume, output, allow_fake_ip) = match &saved {
-        Some(Ok(state)) => (state.volume, state.output.clone(), state.allow_fake_ip),
-        _ => (70, String::new(), false),
+    let (volume, output, allow_fake_ip, reconnect, recording) = match &saved {
+        Some(Ok(state)) => (state.volume, state.output.clone(), state.allow_fake_ip, state.reconnect, state.recording),
+        _ => (70, String::new(), false, false, false),
     };
     let raw = hwnd.0 as isize;
     let player = Player::new(volume, &output, move || {
         let _ = PostMessageW(HWND(raw as _), WM_STATUS, WPARAM(0), LPARAM(0));
     });
+    player.set_reconnect(reconnect);
+    player.set_recording(recording);
     let buttons = player.clone();
     let controls = MediaControls::new(hwnd, move |button| match button {
         Button::Play => buttons.resume(),
@@ -348,6 +362,16 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
     .map_err(|e| eprintln!("media controls unavailable: {e}"))
     .ok();
 
+    // Once-a-day update check in the background; the stamp lives in state.json.
+    std::thread::spawn(|| {
+        if let Ok(store) = StateStore::new() {
+            match taskbar_radio_atlas_bsk::update::maybe_check(&store) {
+                Ok(Some(release)) => crate::diag::event("update", format!("nova versão {} disponível", release.tag)),
+                Ok(None) => {}
+                Err(e) => crate::diag::event("update", format!("checagem falhou: {e}")),
+            }
+        }
+    });
     let dpi = GetDpiForWindow(hwnd) as f32;
     let mut globe = Globe::new(taskbar_radio_atlas_bsk::geo::countries());
     globe.set_drag_threshold(GetSystemMetrics(SM_CXDRAG) as f64 * 96.0 / dpi as f64);
@@ -414,6 +438,7 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
         immediate: bench,
         opened: bench,
         expanding: false,
+        last_track: None,
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     with_app(|app| {
@@ -502,6 +527,47 @@ pub fn bar_volume(step: i32) {
 
 pub fn copy_text(text: &str) -> bool {
     with_app(|app| unsafe { copy_to_clipboard(app.hwnd, text).is_ok() })
+}
+
+/// Re-push the saved reconnect/recording flags into the player (widget menu toggles).
+pub fn apply_player_flags() {
+    with_app(|app| {
+        let (reconnect, recording) = app.saved_flags();
+        app.player.set_reconnect(reconnect);
+        app.player.set_recording(recording);
+    });
+}
+
+/// Seconds left on the sleep timer, when one is running.
+pub fn sleep_left_secs() -> Option<u64> {
+    with_app(|app| app.player.status().sleep_left_secs)
+}
+
+/// Widget menu: start a 30-minute sleep timer, or cancel the running one.
+pub fn cycle_sleep() {
+    with_app(|app| {
+        if app.player.status().sleep_left_secs.is_some() {
+            app.player.set_sleep_timer(None);
+        } else {
+            app.player.set_sleep_timer(Some(Duration::from_secs(30 * 60)));
+        }
+    });
+    unsafe { flush() };
+}
+
+/// Open the playing station's homepage in the default browser.
+pub fn open_current_homepage() -> bool {
+    with_app(|app| {
+        let url = app.player.status().station.map(|s| s.homepage).unwrap_or_default();
+        if !model::is_http_url(&url) {
+            return false;
+        }
+        let file = HSTRING::from(url);
+        unsafe {
+            ShellExecuteW(None, w!("open"), PCWSTR(file.as_ptr()), None, None, SW_SHOWNORMAL);
+        }
+        true
+    })
 }
 
 /// Ends the app: saves a pending volume and destroys the window, which ends the message loop.
@@ -699,9 +765,12 @@ impl App {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        let tabs = ["Mundo", "Favoritos", "Recentes"].map(|t| self.fonts.measure(t, &self.fonts.caption));
+        let tabs: Vec<f32> = ["Mundo", "Top", "Gêneros", "Idiomas", "Favoritos", "Recentes"]
+            .iter()
+            .map(|t| self.fonts.measure(t, &self.fonts.caption))
+            .collect();
         let count = self.fonts.measure(&self.signal_text(), &self.fonts.caption);
-        self.layout = Layout::new(w, h, tabs, count, self.track_visible());
+        self.layout = Layout::new(w, h, &tabs, count, self.track_visible());
         let g = self.layout.globe;
         self.globe.set_size(g.w as f64, g.h as f64);
         self.scroll = self.scroll.clamp(0.0, self.layout.max_scroll(self.atlas.display().len()));
@@ -785,6 +854,15 @@ impl App {
                             Request::Random(excluded) => {
                                 client.random(&excluded.iter().map(String::as_str).collect::<Vec<_>>())
                             }
+                            Request::Top => client.top("clickcount", 100),
+                            Request::Tags => client
+                                .tags()
+                                .map(|rows| rows.into_iter().map(|r| browse_station(&r.name, r.count, true)).collect()),
+                            Request::Languages => client.languages().map(|rows| {
+                                rows.into_iter().map(|r| browse_station(&r.name, r.count, false)).collect()
+                            }),
+                            Request::ByTag(tag) => client.by_tag(tag),
+                            Request::ByLanguage(language) => client.by_language(language),
                         };
                         let _ = tx.send(Done::Fetch(request, result));
                         unsafe {
@@ -897,6 +975,9 @@ impl App {
                 Done::Logo(uuid, result) => {
                     if uuid == self.logo_requested {
                         self.logo = result.ok().map(|logo| (uuid, logo));
+                        // The panel accent follows the station logo while it plays.
+                        let accent = self.logo.as_ref().and_then(|(_, logo)| favicon::dominant_color(logo));
+                        self.theme.accent = accent.unwrap_or_else(|| Theme::system().accent);
                         self.logo_bitmap = None;
                         self.invalidate();
                     }
@@ -942,6 +1023,57 @@ impl App {
 
     // ---- player ----
 
+    fn saved_flags(&self) -> (bool, bool) {
+        self.store.as_ref().and_then(|s| s.load().ok()).map(|s| (s.reconnect, s.recording)).unwrap_or((false, false))
+    }
+
+    /// ListenBrainz: a new ICY title closes the previous listen (30 s+) and opens `playing_now`.
+    /// Runs only with a saved token; state reads happen once per track change.
+    fn scrobble_track(&mut self, status: &Status) {
+        let (Some(station), title) = (status.station.as_ref(), status.title.trim()) else { return };
+        if title.is_empty() || !status.loaded {
+            return;
+        }
+        let parts = model::track_parts(title, &station.name);
+        if parts.artist.is_empty() || parts.title.is_empty() {
+            return;
+        }
+        let key = format!("{}\u{1f}{}", parts.artist, parts.title);
+        if self.last_track.as_ref().is_some_and(|t| t.key == key) {
+            return;
+        }
+        let now = Instant::now();
+        let epoch = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let previous = self.last_track.replace(LastTrack {
+            key,
+            artist: parts.artist.clone(),
+            title: parts.title.clone(),
+            since: now,
+            epoch,
+        });
+        let Some(token) =
+            self.store.as_ref().and_then(|s| s.load().ok()).map(|s| s.listenbrainz_token).filter(|t| !t.is_empty())
+        else {
+            return;
+        };
+        if let Some(prev) = previous {
+            let ms = now.duration_since(prev.since).as_millis() as u64;
+            if ms >= 30_000 {
+                scrobble::listened(
+                    &token,
+                    Listen {
+                        artist: prev.artist,
+                        track: prev.title,
+                        album: None,
+                        listened_at: prev.epoch,
+                        duration_ms: Some(ms),
+                    },
+                );
+            }
+        }
+        scrobble::playing_now(&token, &parts.artist, &parts.title, None);
+    }
+
     fn on_status(&mut self) {
         let status = self.player.status();
         let uuid = status.station.as_ref().map(|s| s.uuid.clone()).unwrap_or_default();
@@ -983,6 +1115,7 @@ impl App {
         } else if !playing {
             self.clicked.clear();
         }
+        self.scrobble_track(&status);
         if !self.volume_pending {
             self.volume = status.volume;
         }
@@ -1130,7 +1263,7 @@ impl App {
     }
 
     fn play_selected(&mut self) {
-        if let Some(effect) = self.atlas.play_selected() {
+        if let Some(effect) = self.atlas.activate_selected() {
             self.run_effects(vec![effect]);
         }
     }
@@ -1151,6 +1284,10 @@ impl App {
     }
 
     fn toggle_favorite(&mut self, station: Station) {
+        // Browse rows (tag:/lang:) are navigation, not stations: never persist them as favorites.
+        if station.uuid.starts_with("tag:") || station.uuid.starts_with("lang:") {
+            return;
+        }
         let Some(store) = &self.store else {
             self.atlas.local_error = "Não foi possível atualizar o favorito".into();
             return;
@@ -1391,13 +1528,18 @@ impl App {
                 let effects = self.atlas.tune_random();
                 self.run_effects(effects);
             }
-            Hit::Tab(0) => {
-                let effects = self.atlas.show_world(true);
-                self.scroll = 0.0;
-                self.run_effects(effects);
-            }
             Hit::Tab(i) => {
-                let effects = self.atlas.show_saved(if i == 1 { Mode::Favorites } else { Mode::Recent });
+                let effects = match i {
+                    0 => {
+                        self.scroll = 0.0;
+                        self.atlas.show_world(true)
+                    }
+                    1 => self.atlas.show_trending(),
+                    2 => self.atlas.show_tags(),
+                    3 => self.atlas.show_languages(),
+                    4 => self.atlas.show_saved(Mode::Favorites),
+                    _ => self.atlas.show_saved(Mode::Recent),
+                };
                 self.scroll = 0.0;
                 self.run_effects(effects);
             }
@@ -1967,11 +2109,14 @@ impl App {
         let l = self.layout.clone();
         // Tabs with the 2 px marker under the active one (World also covers country/search/random).
         let active = match self.atlas.mode() {
-            Mode::Favorites => 1,
-            Mode::Recent => 2,
+            Mode::Trending => 1,
+            Mode::Tags => 2,
+            Mode::Languages => 3,
+            Mode::Favorites => 4,
+            Mode::Recent => 5,
             _ => 0,
         };
-        for (i, label) in ["Mundo", "Favoritos", "Recentes"].iter().enumerate() {
+        for (i, label) in ["Mundo", "Top", "Gêneros", "Idiomas", "Favoritos", "Recentes"].iter().enumerate() {
             let r = l.tabs[i];
             if self.hot(Hit::Tab(i)) {
                 c.round(r.inset(2.0, layout::EDGE), 4.0, t.hover_fill(), 1.0);
@@ -1982,7 +2127,7 @@ impl App {
         // Without the globe, its catalog error moves beside the tabs.
         let error = self.atlas.error();
         if l.map.h <= 0.0 && !error.is_empty() {
-            let x = l.tabs[2].right() + layout::EDGE;
+            let x = l.tabs.last().copied().unwrap_or(l.tabs_bar).right() + layout::EDGE;
             let r = Rect::new(x, l.tabs_bar.y, (l.width - layout::EDGE - x).max(0.0), l.tabs_bar.h);
             c.text(r, error, &c.fonts.caption, t.urgent, 1.0, Align::Right);
         }

@@ -8,6 +8,8 @@ pub mod net;
 pub mod netguard;
 pub mod paths;
 pub mod player;
+pub mod scrobble;
 pub mod smtc;
 pub mod state;
 pub mod ui;
+pub mod update;

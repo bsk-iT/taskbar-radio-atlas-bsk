@@ -11,7 +11,7 @@ mod window;
 use std::io::Write;
 use std::process::ExitCode;
 
-use taskbar_radio_atlas_bsk::{api::Client, model, paths, state::StateStore};
+use taskbar_radio_atlas_bsk::{api::Client, model, paths, scrobble, state::StateStore};
 
 const USAGE: &str = "usage:
   taskbar-radio-atlas-bsk              open the panel (starting in the taskbar if needed)
@@ -21,6 +21,14 @@ const USAGE: &str = "usage:
   taskbar-radio-atlas-bsk --list country <CC>
   taskbar-radio-atlas-bsk --list search <text>
   taskbar-radio-atlas-bsk --list random
+  taskbar-radio-atlas-bsk --top [clicks|votes]
+  taskbar-radio-atlas-bsk --tags
+  taskbar-radio-atlas-bsk --languages
+  taskbar-radio-atlas-bsk --more-like <uuid>
+  taskbar-radio-atlas-bsk --vote <uuid>
+  taskbar-radio-atlas-bsk --export <path>     favorites as M3U
+  taskbar-radio-atlas-bsk --import <path>     merge M3U/JSON favorites
+  taskbar-radio-atlas-bsk --listenbrainz <token|--off>
   taskbar-radio-atlas-bsk --state
   taskbar-radio-atlas-bsk --bench";
 
@@ -45,16 +53,28 @@ fn run(args: &[&str]) -> Result<(), String> {
     if args == ["--state"] {
         let state = StateStore::new().and_then(|store| store.load()).map_err(|e| e.to_string())?;
         println!(
-            "favorites: {}\nrecent: {}\nvolume: {}\noutput: {}\nallowFakeIp: {}",
+            "favorites: {}\nrecent: {}\nvolume: {}\noutput: {}\nallowFakeIp: {}\nreconnect: {}\nrecording: {}\nlistenbrainz: {}\nupdateChecked: {}",
             state.favorites.len(),
             state.recent.len(),
             state.volume,
             if state.output.is_empty() { "(system default)" } else { &state.output },
-            state.allow_fake_ip
+            state.allow_fake_ip,
+            state.reconnect,
+            state.recording,
+            if state.listenbrainz_token.is_empty() { "off" } else { "on" },
+            if state.update_checked.is_empty() { "(never)" } else { &state.update_checked }
         );
         return Ok(());
     }
     let client = Client::new(paths::cache_dir().ok_or("LOCALAPPDATA is not set")?);
+    if matches!(args, ["--tags"] | ["--languages"]) {
+        let rows = if args[0] == "--tags" { client.tags()? } else { client.languages()? };
+        for row in &rows {
+            println!("{} · {}", row.name, row.count);
+        }
+        eprintln!("{} items", rows.len());
+        return Ok(());
+    }
     let stations = match args {
         [] | [settings::STARTUP_ARG] => return run_app(client, args.is_empty()),
         ["--quit"] => {
@@ -64,6 +84,50 @@ fn run(args: &[&str]) -> Result<(), String> {
         ["--list", "world"] => client.world(),
         ["--list", "country", code] => client.country(code),
         ["--list", "search", text @ ..] if !text.is_empty() => client.search(&text.join(" ")),
+        ["--top"] | ["--top", "clicks"] => client.top("clickcount", 100),
+        ["--top", "votes"] => client.top("votes", 100),
+        ["--more-like", uuid] => client.resolve(uuid).and_then(|rows| match rows.into_iter().next() {
+            Some(station) => client.more_like(&station),
+            None => Err("Estação não encontrada".into()),
+        }),
+        ["--vote", uuid] => {
+            client.vote(uuid);
+            println!("voto registrado para {uuid}");
+            return Ok(());
+        }
+        ["--export", path] => {
+            let state = StateStore::new().and_then(|s| s.load()).map_err(|e| e.to_string())?;
+            std::fs::write(path, model::stations_to_m3u(&state.favorites)).map_err(|e| e.to_string())?;
+            println!("{} favoritos exportados para {path}", state.favorites.len());
+            return Ok(());
+        }
+        ["--import", path] => {
+            let store = StateStore::new().map_err(|e| e.to_string())?;
+            let before = store.load().map_err(|e| e.to_string())?.favorites.len();
+            let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let stations = if text.trim_start().starts_with('[') {
+                model::stations_from_json(&text)?
+            } else {
+                model::parse_m3u(&text)
+            };
+            let after = store.import_favorites(&stations).map_err(|e| e.to_string())?.favorites.len();
+            println!("{} importadas, {} novas (total {after})", stations.len(), after - before);
+            return Ok(());
+        }
+        ["--listenbrainz", "off" | "--off"] => {
+            StateStore::new().map_err(|e| e.to_string())?.set_listenbrainz_token("").map_err(|e| e.to_string())?;
+            println!("ListenBrainz desligado");
+            return Ok(());
+        }
+        ["--listenbrainz", token] => {
+            let user = scrobble::validate_token(token)?;
+            StateStore::new()
+                .map_err(|e| e.to_string())?
+                .set_listenbrainz_token(token.trim())
+                .map_err(|e| e.to_string())?;
+            println!("ListenBrainz ligado para {user}");
+            return Ok(());
+        }
         ["--list", "random"] => {
             // Like radio-fetch:440-446, unreadable saved state only drops the history exclusions.
             let recent = StateStore::new().and_then(|s| s.load()).map(|s| s.recent).unwrap_or_default();

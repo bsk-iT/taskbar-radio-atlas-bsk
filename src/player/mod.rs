@@ -2,10 +2,12 @@
 //! Foundation decoder → WASAPI), driven by a controller thread that owns the queue and status.
 //! Behaviour follows the original's mpv + radio-status.lua rules (docs/spec/backend.md §2):
 //! failures stop on the failed station, never reconnect or advance by themselves, and Next/Previous
-//! wrap around the queue.
+//! wrap around the queue. F7 adds opt-in reconnect with backoff, a sleep timer with fade-out and
+//! stream recording; with all three off the behaviour above is unchanged.
 
 mod decode;
 mod output;
+pub(crate) mod record;
 pub mod stream;
 
 pub use output::Output;
@@ -21,7 +23,7 @@ use windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_INVALIDATED;
 use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_LITE, MF_VERSION};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-use crate::model::Station;
+use crate::model::{self, Station};
 use crate::net;
 use crate::state::StateStore;
 use decode::{hr, Decoder};
@@ -54,6 +56,12 @@ pub struct Status {
     pub error: String,
     pub error_detail: String,
     pub station: Option<Station>,
+    /// Seconds left on the sleep timer, when one is running.
+    pub sleep_left_secs: Option<u64>,
+    /// A reconnect retry is pending (backoff running after a drop).
+    pub reconnecting: bool,
+    /// The playing stream is being recorded to a file.
+    pub recording: bool,
 }
 
 enum Command {
@@ -68,6 +76,13 @@ enum Command {
     VolumeBy(i8),
     ToggleMute,
     Output(String),
+    SetReconnect(bool),
+    SetRecording(bool),
+    SleepSet(Option<Duration>),
+    SleepTick(u64),
+    SleepReached(u64),
+    Retry(u64, Option<Station>),
+    Fallback(u64, Option<Station>),
     Title(u64, String),
     Loaded(u64),
     Ended(u64, String),
@@ -75,19 +90,65 @@ enum Command {
 }
 
 /// Live settings shared with the session threads.
+struct Sleep {
+    started: Instant,
+    ends: Instant,
+}
+
+/// Fade length for a timer of `total`: a third of it, capped at three minutes (min 5 s, never
+/// longer than the timer itself). Behaviour ported from NepTune's SleepTimer.
+fn sleep_fade(total: Duration) -> Duration {
+    let third = total / 3;
+    let capped = third.min(Duration::from_secs(3 * 60)).max(Duration::from_secs(5));
+    capped.min(total)
+}
+
+/// Raised-cosine falloff: 1 at the fade start, 0 at the end, halfway (0.5) in the middle.
+fn sleep_gain_at(fraction: f32) -> f32 {
+    let c = (fraction.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).cos();
+    c * c
+}
+
+const MAX_ATTEMPTS: u32 = 3;
+
+fn retry_delay(attempt: u32) -> Duration {
+    match attempt {
+        1 => Duration::from_secs(2),
+        2 => Duration::from_secs(5),
+        _ => Duration::from_secs(10),
+    }
+}
+
 struct Settings {
     volume: AtomicU8,
     muted: AtomicBool,
     output: Mutex<String>,
     output_epoch: AtomicU64,
+    recording: AtomicBool,
+    sleep: Mutex<Option<Sleep>>,
 }
 impl Settings {
-    /// mpv's volume curve: cubic, so the slider feels even.
+    /// mpv's volume curve: cubic, so the slider feels even. The sleep fade multiplies on top,
+    /// so stopping the timer restores the volume instantly.
     fn gain(&self) -> f32 {
         if self.muted.load(Relaxed) {
-            0.0
+            return 0.0;
+        }
+        let base = (self.volume.load(Relaxed) as f32 / 100.0).powi(3);
+        let sleep = self.sleep.lock().unwrap();
+        let Some(sleep) = sleep.as_ref() else { return base };
+        let now = Instant::now();
+        if now >= sleep.ends {
+            return 0.0;
+        }
+        let total = sleep.ends - sleep.started;
+        let fade = sleep_fade(total);
+        let remaining = sleep.ends - now;
+        if remaining >= fade {
+            base
         } else {
-            (self.volume.load(Relaxed) as f32 / 100.0).powi(3)
+            let fraction = 1.0 - remaining.as_secs_f32() / fade.as_secs_f32();
+            base * sleep_gain_at(fraction)
         }
     }
 }
@@ -136,6 +197,8 @@ impl Player {
             muted: AtomicBool::new(false),
             output: Mutex::new(output.to_owned()),
             output_epoch: AtomicU64::new(0),
+            recording: AtomicBool::new(false),
+            sleep: Mutex::new(None),
         });
         let (tx, rx) = mpsc::channel();
         let published = Arc::new(Published { status: Mutex::new(Status::default()), notify: Box::new(notify) });
@@ -148,6 +211,12 @@ impl Player {
             failure: None,
             loaded: false,
             title: String::new(),
+            reconnect: false,
+            attempts: 0,
+            generation: 0,
+            fallback_used: false,
+            sleep_gen: 0,
+            sleep_ends: None,
             settings,
             tx: tx.clone(),
         };
@@ -206,6 +275,18 @@ impl Player {
         }
         self.send(Command::Output(id.to_owned()));
         Ok(())
+    }
+    /// Opt-in: retry a dropped stream with backoff, then fall back to a similar station.
+    pub fn set_reconnect(&self, on: bool) {
+        self.send(Command::SetReconnect(on));
+    }
+    /// Opt-in: record the playing stream while it plays.
+    pub fn set_recording(&self, on: bool) {
+        self.send(Command::SetRecording(on));
+    }
+    /// Stop playback after `duration` (fading out over the last stretch); `None` cancels.
+    pub fn set_sleep_timer(&self, duration: Option<Duration>) {
+        self.send(Command::SleepSet(duration.filter(|d| !d.is_zero())));
     }
     /// Stops playback and ends the controller thread.
     pub fn quit(&self) {
@@ -271,6 +352,12 @@ struct Engine {
     failure: Option<(String, String)>,
     loaded: bool,
     title: String,
+    reconnect: bool,
+    attempts: u32,
+    generation: u64,
+    fallback_used: bool,
+    sleep_gen: u64,
+    sleep_ends: Option<Instant>,
     settings: Arc<Settings>,
     tx: Sender<Command>,
 }
@@ -302,6 +389,7 @@ impl Engine {
             Command::Play(stations, index) => {
                 self.queue = stations;
                 self.position = index;
+                self.reset_retry();
                 self.start();
             }
             Command::Toggle if self.session.is_some() => self.set_paused(!self.paused),
@@ -320,6 +408,7 @@ impl Engine {
                 let len = self.queue.len();
                 let step = if matches!(command, Command::Next) { 1 } else { len - 1 };
                 self.position = (self.position + step) % len;
+                self.reset_retry();
                 self.start();
             }
             Command::Next | Command::Previous => {}
@@ -335,17 +424,144 @@ impl Engine {
                 *self.settings.output.lock().unwrap() = id;
                 self.settings.output_epoch.fetch_add(1, Relaxed);
             }
-            Command::Title(id, title) if current(id, &self.session) => self.title = title,
-            Command::Loaded(id) if current(id, &self.session) => self.loaded = true,
-            Command::Ended(id, detail) if current(id, &self.session) => {
-                self.session = None;
-                let message = if self.loaded { DISCONNECTED } else { UNPLAYABLE };
-                self.failure = Some((message.into(), stream::clip(&detail, 200)));
+            Command::SetReconnect(on) => self.reconnect = on,
+            Command::SetRecording(on) => self.settings.recording.store(on, Relaxed),
+            Command::SleepSet(duration) => self.apply_sleep(duration),
+            Command::SleepTick(gen) if gen == self.sleep_gen => {}
+            Command::SleepReached(gen) if gen == self.sleep_gen => {
+                self.clear_sleep();
+                self.halt();
+                self.failure = None;
+                self.paused = false;
                 self.loaded = false;
+                self.title.clear();
             }
+            Command::Retry(gen, station) if gen == self.generation && self.session.is_none() => {
+                if let Some(station) = station {
+                    if let Some(slot) = self.queue.get_mut(self.position) {
+                        *slot = station;
+                    }
+                }
+                self.failure = None;
+                self.start();
+            }
+            Command::Fallback(gen, station) if gen == self.generation && self.session.is_none() => match station {
+                Some(station) => {
+                    if let Some(slot) = self.queue.get_mut(self.position) {
+                        *slot = station;
+                    }
+                    self.attempts = 0;
+                    self.fallback_used = true;
+                    self.failure = None;
+                    self.start();
+                }
+                None => {
+                    let message = if self.loaded { DISCONNECTED } else { UNPLAYABLE };
+                    self.failure = Some((message.into(), String::new()));
+                    self.loaded = false;
+                }
+            },
+            Command::SleepTick(..) | Command::SleepReached(..) | Command::Retry(..) | Command::Fallback(..) => {}
+            Command::Title(id, title) if current(id, &self.session) => self.title = title,
+            Command::Loaded(id) if current(id, &self.session) => {
+                self.loaded = true;
+                // Audio came back: the retry ladder starts over for the next drop.
+                self.attempts = 0;
+            }
+            Command::Ended(id, detail) if current(id, &self.session) => self.on_ended(detail),
             Command::Title(..) | Command::Loaded(_) | Command::Ended(..) => {}
             Command::Quit => self.halt(),
         }
+    }
+
+    /// Manual navigation abandons any pending retry/fallback of the old station.
+    fn reset_retry(&mut self) {
+        self.generation += 1;
+        self.attempts = 0;
+        self.fallback_used = false;
+    }
+
+    fn on_ended(&mut self, detail: String) {
+        self.session = None;
+        let message = if self.loaded { DISCONNECTED } else { UNPLAYABLE }.to_owned();
+        if self.reconnect && self.attempts < MAX_ATTEMPTS {
+            self.attempts += 1;
+            self.failure = Some((
+                format!("Reconectando… tentativa {} de {MAX_ATTEMPTS}", self.attempts),
+                stream::clip(&detail, 200),
+            ));
+            self.schedule_retry();
+            return;
+        }
+        if self.reconnect && !self.fallback_used {
+            self.failure = Some(("Buscando estação similar…".into(), stream::clip(&detail, 200)));
+            self.schedule_fallback();
+            return;
+        }
+        self.failure = Some((message, stream::clip(&detail, 200)));
+        self.loaded = false;
+    }
+
+    /// After the backoff, re-resolve the station URL (fresh `url_resolved`) and retry in place.
+    fn schedule_retry(&self) {
+        let Some(station) = self.queue.get(self.position).cloned() else { return };
+        let gen = self.generation;
+        let delay = retry_delay(self.attempts);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            thread::sleep(delay);
+            let fresh = crate::paths::cache_dir()
+                .and_then(|dir| crate::api::Client::new(dir).resolve(&station.uuid).ok())
+                .and_then(|rows| rows.into_iter().find(|s| s.uuid == station.uuid));
+            let _ = tx.send(Command::Retry(gen, fresh));
+        });
+    }
+
+    /// Retries exhausted: look for another station sharing the first tag and switch there once.
+    fn schedule_fallback(&self) {
+        let Some(station) = self.queue.get(self.position).cloned() else { return };
+        let gen = self.generation;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let tag = station.tags.split(',').map(str::trim).find(|t| !t.is_empty()).unwrap_or("");
+            let alt = if tag.is_empty() {
+                None
+            } else {
+                crate::paths::cache_dir()
+                    .and_then(|dir| crate::api::Client::new(dir).search(tag).ok())
+                    .and_then(|rows| rows.into_iter().find(|s| s.uuid != station.uuid && model::is_http_url(&s.url)))
+            };
+            let _ = tx.send(Command::Fallback(gen, alt));
+        });
+    }
+
+    fn apply_sleep(&mut self, duration: Option<Duration>) {
+        self.sleep_gen += 1;
+        let gen = self.sleep_gen;
+        match duration {
+            Some(duration) if !duration.is_zero() => {
+                let started = Instant::now();
+                let ends = started + duration;
+                *self.settings.sleep.lock().unwrap() = Some(Sleep { started, ends });
+                self.sleep_ends = Some(ends);
+                let tx = self.tx.clone();
+                thread::spawn(move || loop {
+                    let remaining = ends.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        let _ = tx.send(Command::SleepReached(gen));
+                        break;
+                    }
+                    thread::sleep(remaining.min(Duration::from_secs(30)));
+                    let _ = tx.send(Command::SleepTick(gen));
+                });
+            }
+            _ => self.clear_sleep(),
+        }
+    }
+
+    fn clear_sleep(&mut self) {
+        *self.settings.sleep.lock().unwrap() = None;
+        self.sleep_ends = None;
     }
 
     fn set_paused(&mut self, paused: bool) {
@@ -405,6 +621,12 @@ impl Engine {
             error,
             error_detail,
             station: self.queue.get(self.position).cloned(),
+            sleep_left_secs: self.sleep_ends.and_then(|ends| {
+                let remaining = ends.saturating_duration_since(Instant::now());
+                (!remaining.is_zero()).then(|| remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0))
+            }),
+            reconnecting: self.reconnect && self.attempts > 0 && self.session.is_none(),
+            recording: self.settings.recording.load(Relaxed),
         }
     }
 }
@@ -451,22 +673,37 @@ unsafe fn play_station(id: u64, station: &Station, control: &Control, events: &S
     let mut reader = stream::connect(&station.url, allow_fake_ip, title.clone(), control.cancel.clone())?;
     // About 1 MiB of compressed audio (~25 s at 320 kbps) rides out network stalls, like mpv's cache.
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(64);
+    // Post-ICY bytes are teed to the recorder here, before demuxing frames.
+    let recorder = record::Recorder::new().map(|r| Arc::new(Mutex::new(r)));
+    let rec_settings = control.settings.clone();
+    let rec_name = station.name.clone();
+    let rec_thread = recorder.clone();
     thread::Builder::new()
         .name("radio-network".into())
-        .spawn(move || loop {
-            let mut chunk = vec![0; 16384];
-            match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    chunk.truncate(n);
-                    if tx.send(Ok(chunk)).is_err() {
+        .spawn(move || {
+            loop {
+                let mut chunk = vec![0; 16384];
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        chunk.truncate(n);
+                        if rec_settings.recording.load(Relaxed) {
+                            if let Some(rec) = &rec_thread {
+                                let _ = rec.lock().unwrap().offer(&rec_name, &chunk);
+                            }
+                        }
+                        if tx.send(Ok(chunk)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
                         break;
                     }
                 }
-                Err(e) => {
-                    let _ = tx.send(Err(e.to_string()));
-                    break;
-                }
+            }
+            if let Some(rec) = &rec_thread {
+                rec.lock().unwrap().close();
             }
         })
         .map_err(|e| e.to_string())?;
@@ -476,7 +713,18 @@ unsafe fn play_station(id: u64, station: &Station, control: &Control, events: &S
     let mut loaded = false;
     while !control.stopped() {
         match demux.unit().map_err(|e| e.to_string())? {
-            Unit::Config(config) => decoder = Some(Decoder::new(&config).map_err(hr)?),
+            Unit::Config(config) => {
+                if let Some(rec) = &recorder {
+                    let ext = match config.codec {
+                        stream::Codec::Mp3 => "mp3",
+                        stream::Codec::Mp2 => "mp2",
+                        stream::Codec::Aac => "aac",
+                        stream::Codec::Opus | stream::Codec::Vorbis => "ogg",
+                    };
+                    rec.lock().unwrap().set_codec(ext);
+                }
+                decoder = Some(Decoder::new(&config).map_err(hr)?);
+            }
             Unit::Data(packet) => {
                 let decoder = decoder.as_mut().ok_or(stream::UNSUPPORTED)?;
                 decoder.decode(&packet, |pcm, format| {
@@ -574,11 +822,19 @@ mod tests {
             failure: None,
             loaded: false,
             title: String::new(),
+            reconnect: false,
+            attempts: 0,
+            generation: 0,
+            fallback_used: false,
+            sleep_gen: 0,
+            sleep_ends: None,
             settings: Arc::new(Settings {
                 volume: AtomicU8::new(70),
                 muted: AtomicBool::new(false),
                 output: Mutex::new(String::new()),
                 output_epoch: AtomicU64::new(0),
+                recording: AtomicBool::new(false),
+                sleep: Mutex::new(None),
             }),
             tx,
         }
@@ -646,5 +902,87 @@ mod tests {
         e.handle(Command::Volume(3));
         e.handle(Command::VolumeBy(-5));
         assert_eq!(e.status().volume, 0);
+    }
+
+    #[test]
+    fn sleep_fade_and_gain_math() {
+        assert_eq!(sleep_fade(Duration::from_secs(90 * 60)), Duration::from_secs(3 * 60));
+        assert_eq!(sleep_fade(Duration::from_secs(30)), Duration::from_secs(10));
+        assert_eq!(sleep_fade(Duration::from_secs(9)), Duration::from_secs(5));
+        assert_eq!(sleep_fade(Duration::from_secs(2)), Duration::from_secs(2));
+        assert!((sleep_gain_at(0.0) - 1.0).abs() < 1e-6);
+        assert!((sleep_gain_at(0.5) - 0.5).abs() < 1e-6);
+        assert!(sleep_gain_at(1.0).abs() < 1e-6);
+        assert_eq!(retry_delay(1), Duration::from_secs(2));
+        assert_eq!(retry_delay(2), Duration::from_secs(5));
+        assert_eq!(retry_delay(3), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn sleep_timer_expiry_stops_and_stale_ticks_are_ignored() {
+        let mut e = engine();
+        e.handle(Command::Play(vec![station("a")], 0));
+        assert!(e.session.is_some());
+        e.handle(Command::SleepSet(Some(Duration::from_secs(120))));
+        let s = e.status();
+        assert!(matches!(s.sleep_left_secs, Some(119..=120)), "{:?}", s.sleep_left_secs);
+        // Not in the fade yet: full cubic gain.
+        assert!((e.settings.gain() - 0.343).abs() < 1e-6);
+        e.handle(Command::SleepReached(999));
+        assert!(e.session.is_some());
+        e.handle(Command::SleepReached(e.sleep_gen));
+        let s = e.status();
+        assert!(e.session.is_none() && s.stopped && s.sleep_left_secs.is_none());
+        assert!((e.settings.gain() - 0.343).abs() < 1e-6);
+        e.handle(Command::Quit);
+    }
+
+    #[test]
+    fn reconnect_ladder_then_one_fallback() {
+        let mut e = engine();
+        e.handle(Command::SetReconnect(true));
+        e.handle(Command::Play(vec![station("a"), station("b")], 0));
+        let gen = e.generation;
+        for try_no in 1..=MAX_ATTEMPTS {
+            let id = e.session.as_ref().unwrap().0;
+            e.handle(Command::Ended(id, "drop".into()));
+            let s = e.status();
+            assert!(s.error.contains("Reconectando"), "{s:?}");
+            assert!(s.error.matches(&try_no.to_string()).count() >= 1, "{s:?}");
+            assert!(s.reconnecting);
+            e.handle(Command::Retry(gen, None));
+            assert!(e.session.is_some() && e.status().error.is_empty());
+        }
+        // Third retry down: fallback search instead of a fourth retry.
+        let id = e.session.as_ref().unwrap().0;
+        e.handle(Command::Ended(id, "drop".into()));
+        assert_eq!(e.status().error, "Buscando estação similar…");
+        e.handle(Command::Fallback(gen, Some(station("z"))));
+        let s = e.status();
+        assert_eq!(s.station.unwrap().uuid, "z");
+        assert!(e.session.is_some());
+        // The fallback station gets its own ladder, then the ladder ends for good.
+        for _ in 0..MAX_ATTEMPTS {
+            let id = e.session.as_ref().unwrap().0;
+            e.handle(Command::Ended(id, "drop".into()));
+            e.handle(Command::Retry(gen, None));
+        }
+        let id = e.session.as_ref().unwrap().0;
+        e.handle(Command::Ended(id, "drop".into()));
+        assert_eq!(e.status().error, UNPLAYABLE);
+        e.handle(Command::Quit);
+    }
+
+    #[test]
+    fn reconnect_off_keeps_original_failure() {
+        let mut e = engine();
+        e.handle(Command::Play(vec![station("a")], 0));
+        let id = e.session.as_ref().unwrap().0;
+        e.handle(Command::Ended(id, "drop".into()));
+        assert_eq!(e.status().error, UNPLAYABLE);
+        assert!(!e.status().reconnecting);
+        e.handle(Command::SetRecording(true));
+        assert!(e.status().recording);
+        e.handle(Command::Quit);
     }
 }

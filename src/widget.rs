@@ -22,6 +22,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::{bar, diag, settings, window};
+use taskbar_radio_atlas_bsk::state::StateStore;
 use taskbar_radio_atlas_bsk::ui::theme::Theme;
 
 pub const CONTROLLER_CLASS: PCWSTR = w!("TaskbarRadioAtlasBskController");
@@ -46,6 +47,10 @@ const CMD_TRAY: usize = 5;
 const CMD_AUTOSTART: usize = 6;
 const CMD_COPY: usize = 7;
 const CMD_EXIT: usize = 8;
+const CMD_RECONNECT: usize = 9;
+const CMD_RECORD: usize = 10;
+const CMD_SLEEP: usize = 11;
+const CMD_HOMEPAGE: usize = 12;
 
 static CONTROLLER: AtomicIsize = AtomicIsize::new(0);
 
@@ -669,6 +674,10 @@ unsafe fn menu_anchor(controller: HWND, point: POINT) -> (i32, i32, TRACK_POPUP_
     }
 }
 
+fn saved_flag(reconnect: bool) -> bool {
+    StateStore::new().and_then(|s| s.load()).map(|s| if reconnect { s.reconnect } else { s.recording }).unwrap_or(false)
+}
+
 unsafe fn show_menu(controller: HWND, point: Option<POINT>) {
     let Ok(menu) = CreatePopupMenu() else { return };
     let state = window::bar_state().unwrap_or_default();
@@ -681,6 +690,16 @@ unsafe fn show_menu(controller: HWND, point: Option<POINT>) {
     menu_item(menu, CMD_WIDGET, "Mostrar na barra de tarefas", settings::widget_mode());
     menu_item(menu, CMD_TRAY, "Mostrar na bandeja", !settings::widget_mode());
     menu_item(menu, CMD_AUTOSTART, "Iniciar com o Windows", settings::autostart_enabled());
+    menu_item(menu, CMD_RECONNECT, "Reconectar se cair", saved_flag(true));
+    menu_item(menu, CMD_RECORD, "Gravar stream", saved_flag(false));
+    let sleep_label = match window::sleep_left_secs() {
+        Some(s) if s >= 60 => format!("Cancelar timer ({} min)", s.div_ceil(60)),
+        Some(s) => format!("Cancelar timer ({s} s)"),
+        None => "Dormir em 30 minutos".to_owned(),
+    };
+    menu_item(menu, CMD_SLEEP, &sleep_label, window::sleep_left_secs().is_some());
+    menu_item(menu, CMD_HOMEPAGE, "Página da estação", false);
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     menu_item(menu, CMD_COPY, "Copiar diagnóstico", false);
     menu_item(menu, CMD_EXIT, "Sair", false);
     let point = point.unwrap_or_else(|| {
@@ -707,6 +726,24 @@ unsafe fn show_menu(controller: HWND, point: Option<POINT>) {
             redraw();
         }
         CMD_AUTOSTART => settings::set_autostart(!settings::autostart_enabled()),
+        CMD_RECONNECT => {
+            if let Ok(store) = StateStore::new() {
+                let _ = store.set_reconnect(!saved_flag(true));
+            }
+            window::apply_player_flags();
+        }
+        CMD_RECORD => {
+            if let Ok(store) = StateStore::new() {
+                let _ = store.set_recording(!saved_flag(false));
+            }
+            window::apply_player_flags();
+        }
+        CMD_SLEEP => window::cycle_sleep(),
+        CMD_HOMEPAGE => {
+            if !window::open_current_homepage() {
+                message(controller, "A estação não publica uma página.", MB_ICONINFORMATION);
+            }
+        }
         CMD_COPY => match diag::report() {
             Some(text) if window::copy_text(&text) => {}
             Some(_) => message(controller, "Não foi possível copiar o diagnóstico. Tente novamente.", MB_ICONWARNING),

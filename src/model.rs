@@ -36,6 +36,83 @@ pub fn clamp(value: f64, minimum: f64, maximum: f64) -> f64 {
     }
 }
 
+/// Station URLs in the directory are plain HTTP(S); anything else (file:, local paths) is refused.
+pub fn is_http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Favorites as an M3U playlist: `#EXTINF` carries the name, the URL follows.
+pub fn stations_to_m3u(stations: &[Station]) -> String {
+    let mut out = String::from("#EXTM3U\n");
+    for station in stations {
+        out.push_str(&format!("#EXTINF:-1,{}\n{}\n", clean_text(&station.name), station.url));
+    }
+    out
+}
+
+/// Parse an M3U/PLS-ish playlist into stations. Imported rows get a stable UUID derived from the
+/// URL, so re-importing the same file dedupes instead of duplicating favorites.
+pub fn parse_m3u(text: &str) -> Vec<Station> {
+    let mut result = Vec::new();
+    let mut pending_name: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("#extinf:")) {
+            pending_name = line.rsplit_once(',').map(|(_, name)| clean_text(name));
+            continue;
+        }
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        if is_http_url(line) {
+            let name = pending_name.take().filter(|n| !n.is_empty()).unwrap_or_else(|| "Unknown station".into());
+            result.push(Station { uuid: stable_uuid(line), name, url: line.to_owned(), ..Default::default() });
+        } else {
+            pending_name = None;
+        }
+        if result.len() >= 500 {
+            break;
+        }
+    }
+    result
+}
+
+/// Import the JSON form (a `Vec<Station>`; the same shape `state.json` stores).
+pub fn stations_from_json(text: &str) -> Result<Vec<Station>, String> {
+    let rows: Vec<Station> = serde_json::from_slice(text.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .take(500)
+        .filter(|s| is_http_url(&s.url))
+        .map(|mut s| {
+            if s.uuid.is_empty() {
+                s.uuid = stable_uuid(&s.url);
+            }
+            if s.name.is_empty() {
+                s.name = "Unknown station".into();
+            }
+            s
+        })
+        .collect())
+}
+
+/// Deterministic UUID-shaped id for an imported URL (FNV-1a, two rounds). Identity only — it
+/// never needs to resolve against the directory.
+pub fn stable_uuid(seed: &str) -> String {
+    fn fnv(bytes: &[u8], mut hash: u64) -> u64 {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        hash
+    }
+    let h1 = fnv(seed.as_bytes(), 0xcbf2_9ce4_8422_2325);
+    let h2 = fnv(seed.as_bytes(), h1 ^ 0x9e37_79b9_7f4a_7c15);
+    let all = format!("{h1:016x}{h2:016x}");
+    format!("{}-{}-{}-{}-{}", &all[0..8], &all[8..12], &all[12..16], &all[16..20], &all[20..32])
+}
+
 pub fn combine_stations(groups: &[&[Station]], maximum: Option<usize>, replace_duplicates: bool) -> Vec<Station> {
     let limit = maximum.filter(|&n| n > 0).unwrap_or(500);
     let mut output = Vec::new();
@@ -285,5 +362,44 @@ mod tests {
         assert_eq!((kelvin.artist.as_str(), kelvin.title.as_str()), ("Artist", "Song"));
         assert_eq!(track_parts("école fm: Artist - Song", "ÉCOLE FM").artist, "Artist");
         assert_eq!(track_parts("ΟΣ: Artist - Song", "ος").artist, "Artist");
+    }
+
+    #[test]
+    fn transfer_m3u_and_json() {
+        let rows = vec![
+            Station {
+                uuid: "u1".into(),
+                name: "Rádio Um".into(),
+                url: "https://a.example/stream".into(),
+                ..Default::default()
+            },
+            Station {
+                uuid: "u2".into(),
+                name: "Rádio Dois".into(),
+                url: "http://b.example:8000/x".into(),
+                ..Default::default()
+            },
+        ];
+        let m3u = stations_to_m3u(&rows);
+        assert_eq!(
+            m3u,
+            "#EXTM3U\n#EXTINF:-1,Rádio Um\nhttps://a.example/stream\n#EXTINF:-1,Rádio Dois\nhttp://b.example:8000/x\n"
+        );
+        let back = parse_m3u(&m3u);
+        assert_eq!(back.len(), 2);
+        assert_eq!((back[0].name.as_str(), back[0].url.as_str()), ("Rádio Um", "https://a.example/stream"));
+        assert_eq!(back[0].uuid, stable_uuid("https://a.example/stream"));
+        assert_eq!(back[0].uuid.len(), 36);
+        // PLS headers and non-http lines are skipped; a bare URL still imports.
+        let messy = parse_m3u("#EXTM3U\n#EXTGRP:x\nhttps://c.example/s\nfile:///local.mp3\n");
+        assert_eq!(messy.len(), 1);
+        assert_eq!(messy[0].name, "Unknown station");
+        let json = stations_from_json(
+            r#"[{"name":"J","url":"https://j.example/s"},{"name":"F","url":"file:///x.mp3"},{"url":"https://k.example/s"}]"#,
+        )
+        .unwrap();
+        assert_eq!(json.len(), 2);
+        assert_eq!(json[1].name, "Unknown station");
+        assert!(stations_from_json("{}").is_err());
     }
 }

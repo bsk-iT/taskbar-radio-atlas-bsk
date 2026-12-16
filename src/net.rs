@@ -344,7 +344,7 @@ impl Read for Body {
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
 }
-fn request(url: &Url, opts: &Options, deadline: Instant) -> Result<Stream, Error> {
+fn request(url: &Url, opts: &Options, deadline: Instant, method: &str, body: Option<&[u8]>) -> Result<Stream, Error> {
     let check_cancel = || match &opts.cancel {
         Some(cancel) if cancel.cancelled.load(Ordering::Relaxed) => {
             Err(io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled"))
@@ -400,7 +400,10 @@ fn request(url: &Url, opts: &Options, deadline: Instant) -> Result<Stream, Error
     } else {
         Box::new(socket)
     };
-    write!(stream, "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: taskbar-radio-atlas-bsk/{} (https://github.com/bsk-iT/taskbar-radio-atlas-bsk)\r\nAccept: */*\r\nConnection: close\r\n", url.target, url.authority, env!("CARGO_PKG_VERSION"))?;
+    write!(stream, "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: taskbar-radio-atlas-bsk/{} (https://github.com/bsk-iT/taskbar-radio-atlas-bsk)\r\nAccept: */*\r\nConnection: close\r\n", method, url.target, url.authority, env!("CARGO_PKG_VERSION"))?;
+    if let Some(body) = body {
+        write!(stream, "Content-Length: {}\r\n", body.len())?;
+    }
     for (name, value) in &opts.headers {
         if name.is_empty()
             || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -411,6 +414,9 @@ fn request(url: &Url, opts: &Options, deadline: Instant) -> Result<Stream, Error
         write!(stream, "{name}: {value}\r\n")?;
     }
     write!(stream, "\r\n")?;
+    if let Some(body) = body {
+        stream.write_all(body)?;
+    }
     let mut input = BufReader::new(stream);
     let mut limit = 65536;
     let status_line = line(&mut input, &mut limit)?;
@@ -451,14 +457,32 @@ fn request(url: &Url, opts: &Options, deadline: Instant) -> Result<Stream, Error
     Ok(Stream { status, headers, reader: Box::new(Body { input, kind }) })
 }
 pub fn open(url: &str, opts: &Options) -> Result<Stream, Error> {
+    open_method(url, opts, "GET", None)
+}
+
+/// One request with a body (ListenBrainz submit). Redirects are only replayed when the method
+/// survives them (307/308); anything else is returned to the caller as-is.
+pub fn post(url: &str, opts: &Options, body: &[u8]) -> Result<Response, Error> {
+    let stream = open_method(url, opts, "POST", Some(body))?;
+    read_response(stream, opts)
+}
+
+fn open_method(url: &str, opts: &Options, method: &str, body: Option<&[u8]>) -> Result<Stream, Error> {
     let mut url = Url::parse(url)?;
     let deadline = Instant::now().checked_add(opts.timeout).ok_or_else(|| Error::Protocol("invalid timeout".into()))?;
+    let mut method = method;
+    let mut body = body;
     for hop in 0..=3 {
         if opts.https_only && !url.secure {
             return Err(Error::InvalidUrl("HTTPS required".into()));
         }
-        let response = request(&url, opts, deadline)?;
+        let response = request(&url, opts, deadline, method, body)?;
         if !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(response);
+        }
+        // A POST is only replayed verbatim on 307/308; other redirects end the request here
+        // instead of silently changing method or dropping the body.
+        if method == "POST" && !matches!(response.status, 307 | 308) {
             return Ok(response);
         }
         if hop == 3 {
@@ -466,12 +490,19 @@ pub fn open(url: &str, opts: &Options) -> Result<Stream, Error> {
         }
         let location =
             header(&response.headers, "location").ok_or_else(|| Error::Protocol("redirect missing Location".into()))?;
+        if method == "POST" && response.status == 303 {
+            method = "GET";
+            body = None;
+        }
         url = url.resolve(location)?;
     }
     unreachable!()
 }
 pub fn get(url: &str, opts: &Options) -> Result<Response, Error> {
-    let stream = open(url, opts)?;
+    read_response(open(url, opts)?, opts)
+}
+
+fn read_response(stream: Stream, opts: &Options) -> Result<Response, Error> {
     let mut body = Vec::new();
     stream.reader.take((opts.max_body as u64).saturating_add(1)).read_to_end(&mut body)?;
     if body.len() > opts.max_body {

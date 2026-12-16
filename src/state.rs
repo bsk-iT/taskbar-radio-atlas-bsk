@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Map, Value};
 
-use crate::{model::Station, paths};
+use crate::{
+    model::{self, Station},
+    paths,
+};
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -52,6 +55,14 @@ pub struct State {
     pub volume: u8,
     pub output: String,
     pub allow_fake_ip: bool,
+    /// F7: retry a dropped stream with backoff instead of stopping (off = original behaviour).
+    pub reconnect: bool,
+    /// F7: record the playing stream to a file (see `record.rs` in the player).
+    pub recording: bool,
+    /// ListenBrainz user token; empty = scrobbling off. A credential, never logged.
+    pub listenbrainz_token: String,
+    /// Last day (`YYYY-MM-DD`) the update check ran; empty = never.
+    pub update_checked: String,
 }
 
 pub struct StateStore {
@@ -108,6 +119,61 @@ impl StateStore {
         }
         self.update(|data| {
             data.insert("volume".into(), json!(volume));
+            Ok(())
+        })
+    }
+
+    /// Merge imported stations into favorites: existing entries win, new ones append in order.
+    pub fn import_favorites(&self, stations: &[Station]) -> Result<State, StateError> {
+        self.update(|data| {
+            let favorites = data.get_mut("favorites").and_then(Value::as_array_mut).expect("validated favorites");
+            for station in stations {
+                if station.uuid.is_empty() || !model::is_http_url(&station.url) {
+                    continue;
+                }
+                let exists = favorites.iter().any(|item| {
+                    item.get("uuid").and_then(Value::as_str) == Some(station.uuid.as_str())
+                        || item.get("url").and_then(Value::as_str) == Some(station.url.as_str())
+                });
+                if !exists && favorites.len() < 500 {
+                    favorites
+                        .push(serde_json::to_value(station).map_err(|_| StateError::InvalidInput("invalid station"))?);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_reconnect(&self, on: bool) -> Result<State, StateError> {
+        self.update(|data| {
+            data.insert("reconnect".into(), json!(on));
+            Ok(())
+        })
+    }
+
+    pub fn set_recording(&self, on: bool) -> Result<State, StateError> {
+        self.update(|data| {
+            data.insert("recording".into(), json!(on));
+            Ok(())
+        })
+    }
+
+    pub fn set_listenbrainz_token(&self, token: &str) -> Result<State, StateError> {
+        if !token.is_empty() && !valid_token(token) {
+            return Err(StateError::InvalidInput("invalid ListenBrainz token"));
+        }
+        self.update(|data| {
+            data.insert("listenbrainzToken".into(), json!(token));
+            Ok(())
+        })
+    }
+
+    pub fn set_update_checked(&self, day: &str) -> Result<State, StateError> {
+        if !valid_day(day) {
+            return Err(StateError::InvalidInput("invalid day"));
+        }
+        self.update(|data| {
+            data.insert("updateChecked".into(), json!(day));
             Ok(())
         })
     }
@@ -196,12 +262,36 @@ impl StateStore {
             None => false,
             Some(value) => value.as_bool().ok_or_else(|| self.invalid())?,
         };
+        let flag = |key: &str| -> Result<bool, StateError> {
+            match data.get(key) {
+                None | Some(Value::Null) => Ok(false),
+                Some(value) => value.as_bool().ok_or_else(|| self.invalid()),
+            }
+        };
+        let text = |key: &str| -> Result<String, StateError> {
+            match data.get(key) {
+                None | Some(Value::Null) => Ok(String::new()),
+                Some(value) => Ok(value.as_str().ok_or_else(|| self.invalid())?.to_owned()),
+            }
+        };
+        let listenbrainz_token = text("listenbrainzToken")?;
+        if !listenbrainz_token.is_empty() && !valid_token(&listenbrainz_token) {
+            return Err(self.invalid());
+        }
+        let update_checked = text("updateChecked")?;
+        if !update_checked.is_empty() && !valid_day(&update_checked) {
+            return Err(self.invalid());
+        }
         Ok(State {
             favorites: list("favorites", 500)?,
             recent: list("recent", 30)?,
             volume,
             output: output.to_owned(),
             allow_fake_ip,
+            reconnect: flag("reconnect")?,
+            recording: flag("recording")?,
+            listenbrainz_token,
+            update_checked,
         })
     }
 
@@ -246,8 +336,21 @@ impl StateStore {
     }
 }
 
-// The original's sink-name charset plus braces: Windows endpoint IDs look like
-// `{0.0.0.00000000}.{9f3b8e2a-...}`.
+/// ListenBrainz tokens are opaque; accept printable non-space ASCII up to a generous bound.
+fn valid_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 256 && token.bytes().all(|b| (33..=126).contains(&b))
+}
+
+/// `YYYY-MM-DD` shape check (no calendar validation; it is only a throttle stamp).
+fn valid_day(day: &str) -> bool {
+    let b = day.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+// Windows endpoint IDs look like `{0.0.0.00000000}.{9f3b8e2a-...}`; the braces and separators are the original's sink-name charset.
 fn valid_output(output: &str) -> bool {
     output.len() <= 160 && output.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:+-{}".contains(&b))
 }
@@ -397,5 +500,37 @@ mod tests {
         fs::write(&f.store.path, &bytes).unwrap();
         assert!(matches!(f.store.set_volume(100), Err(StateError::InvalidState { .. })));
         assert_eq!(fs::read(&f.store.path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn f7_fields_defaults_roundtrip_and_import() {
+        let f = Fixture::new();
+        let state = f.store.load().unwrap();
+        assert!(!state.reconnect && !state.recording);
+        assert!(state.listenbrainz_token.is_empty() && state.update_checked.is_empty());
+        assert!(f.store.set_reconnect(true).unwrap().reconnect);
+        assert!(f.store.set_recording(true).unwrap().recording);
+        assert_eq!(f.store.set_listenbrainz_token("tok-123_ABC").unwrap().listenbrainz_token, "tok-123_ABC");
+        assert!(matches!(f.store.set_listenbrainz_token("tem espaço"), Err(StateError::InvalidInput(_))));
+        assert_eq!(f.store.set_update_checked("2026-12-16").unwrap().update_checked, "2026-12-16");
+        assert!(matches!(f.store.set_update_checked("16/12/2026"), Err(StateError::InvalidInput(_))));
+        // Import: existing wins on uuid OR url, new appends, non-http is dropped.
+        let mut one = station(1);
+        one.url = "https://one.example/s".into();
+        f.store.toggle_favorite(&one).unwrap();
+        let mut dup_url = station(2);
+        dup_url.url = one.url.clone();
+        let mut fresh = station(3);
+        fresh.url = "https://example.com/s".into();
+        let mut bad = station(4);
+        bad.url = "file:///x.mp3".into();
+        let state = f.store.import_favorites(&[dup_url, fresh, bad]).unwrap();
+        assert_eq!(state.favorites.len(), 2);
+        assert_eq!(state.favorites[1].uuid, station(3).uuid);
+        // Invalid persisted F7 fields are refused like the rest of the schema.
+        fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"reconnect":"yes"}"#).unwrap();
+        assert!(matches!(f.store.load(), Err(StateError::InvalidState { .. })));
+        fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"updateChecked":"ontem"}"#).unwrap();
+        assert!(matches!(f.store.load(), Err(StateError::InvalidState { .. })));
     }
 }
