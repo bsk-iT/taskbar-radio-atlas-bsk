@@ -15,6 +15,22 @@ pub enum Mode {
     Search,
     Country,
     Random,
+    /// Most played stations right now (F7).
+    Trending,
+    /// Genre names to browse (rows are pseudo-stations, see `browse_station`).
+    Tags,
+    /// Language names to browse.
+    Languages,
+}
+
+/// A browse row: `tag:<name>` / `lang:<name>` uuid, display name carries the station count.
+pub fn browse_station(name: &str, count: u64, tag: bool) -> Station {
+    Station {
+        uuid: format!("{}:{name}", if tag { "tag" } else { "lang" }),
+        name: format!("{name} · {count}"),
+        tags: name.to_owned(),
+        ..Default::default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +40,11 @@ pub enum Request {
     Search(String),
     /// Station ids to avoid.
     Random(Vec<String>),
+    Top,
+    Tags,
+    Languages,
+    ByTag(String),
+    ByLanguage(String),
 }
 
 impl Request {
@@ -33,6 +54,10 @@ impl Request {
             Self::Country(_) => Mode::Country,
             Self::Search(_) => Mode::Search,
             Self::Random(_) => Mode::Random,
+            Self::Top => Mode::Trending,
+            Self::Tags => Mode::Tags,
+            Self::Languages => Mode::Languages,
+            Self::ByTag(_) | Self::ByLanguage(_) => Mode::Search,
         }
     }
     /// Same action and value (random exclusions are recomputed, so they don't count).
@@ -135,6 +160,9 @@ impl Atlas {
             return self.error().to_owned();
         }
         match self.mode() {
+            Mode::Trending => "Nenhuma estação em alta agora.".into(),
+            Mode::Tags => "Sem gêneros no diretório.".into(),
+            Mode::Languages => "Sem idiomas no diretório.".into(),
             Mode::Favorites => "Nenhum favorito ainda. Selecione uma estação e aperte F.".into(),
             Mode::Recent => "Nenhuma rádio ouvida ainda.".into(),
             Mode::Search => format!("Nenhuma estação encontrada para “{}”.", self.search.trim()),
@@ -190,6 +218,10 @@ impl Atlas {
     /// The queue for playing the selected row (RadioAtlas.qml playStation): remote lists are cut
     /// to 500 stations around it, saved lists play whole.
     pub fn play_selected(&self) -> Option<Effect> {
+        // Browse rows have nothing to play; `activate_selected` turns them into a fetch.
+        if matches!(self.mode(), Mode::Tags | Mode::Languages) {
+            return None;
+        }
         let station = self.selected_station()?;
         let rows = self.display();
         if self.remote() {
@@ -229,6 +261,42 @@ impl Atlas {
         if refresh {
             effects.extend(self.start_fetch(Request::World));
         }
+        effects
+    }
+
+    /// User activation of the selected row: browse rows fetch their stations, the rest plays.
+    pub fn activate_selected(&mut self) -> Option<Effect> {
+        if matches!(self.mode(), Mode::Tags | Mode::Languages) {
+            let row = self.selected_station()?;
+            let (tag, name) = row.uuid.split_once(':')?;
+            self.search = name.to_owned();
+            return self.start_fetch(if tag == "tag" {
+                Request::ByTag(name.to_owned())
+            } else {
+                Request::ByLanguage(name.to_owned())
+            });
+        }
+        self.play_selected()
+    }
+
+    pub fn show_trending(&mut self) -> Vec<Effect> {
+        let mut effects = self.leave_search();
+        self.set_list(Mode::Trending, Vec::new(), false);
+        effects.extend(self.start_fetch(Request::Top));
+        effects
+    }
+
+    pub fn show_tags(&mut self) -> Vec<Effect> {
+        let mut effects = self.leave_search();
+        self.set_list(Mode::Tags, Vec::new(), false);
+        effects.extend(self.start_fetch(Request::Tags));
+        effects
+    }
+
+    pub fn show_languages(&mut self) -> Vec<Effect> {
+        let mut effects = self.leave_search();
+        self.set_list(Mode::Languages, Vec::new(), false);
+        effects.extend(self.start_fetch(Request::Languages));
         effects
     }
 
@@ -360,13 +428,17 @@ impl Atlas {
     }
 
     fn still_wanted(&self, request: &Request) -> bool {
-        self.mode() == request.mode()
-            && match request {
-                Request::World => true,
-                Request::Random(_) => self.random_pending,
-                Request::Search(text) => self.search.trim() == text,
-                Request::Country(code) => &self.browsed_country == code,
-            }
+        match request {
+            // Browse fetches run from the Tags/Languages list but land in Search mode.
+            Request::ByTag(name) | Request::ByLanguage(name) => self.search.trim() == name,
+            Request::World => self.mode() == Mode::World,
+            Request::Top => self.mode() == Mode::Trending,
+            Request::Tags => self.mode() == Mode::Tags,
+            Request::Languages => self.mode() == Mode::Languages,
+            Request::Random(_) => self.mode() == Mode::Random && self.random_pending,
+            Request::Search(text) => self.mode() == Mode::Search && self.search.trim() == text,
+            Request::Country(code) => self.mode() == Mode::Country && &self.browsed_country == code,
+        }
     }
 
     /// A fetch ended. `result` is the station list or an error.
@@ -410,7 +482,10 @@ impl Atlas {
                     self.apply_country_stations(&code, &rows);
                 }
             }
-            Request::Search(_) => self.set_list(Mode::Search, rows, true),
+            Request::Search(_) | Request::ByTag(_) | Request::ByLanguage(_) => self.set_list(Mode::Search, rows, true),
+            Request::Top => self.set_list(Mode::Trending, rows, true),
+            Request::Tags => self.set_list(Mode::Tags, rows, true),
+            Request::Languages => self.set_list(Mode::Languages, rows, true),
             Request::Random(_) => {
                 self.set_list(Mode::Random, rows, false);
                 if play_random {
@@ -652,6 +727,10 @@ mod tests {
             volume: 70,
             output: String::new(),
             allow_fake_ip: false,
+            reconnect: false,
+            recording: false,
+            listenbrainz_token: String::new(),
+            update_checked: String::new(),
         });
         atlas.show_saved(Mode::Favorites);
         atlas.set_selection(Some(2), false);

@@ -130,6 +130,51 @@ impl Client {
             let _ = net::get(&url, &options(Duration::from_secs(4)));
         });
     }
+    /// F7: vote a station up in the directory (fire-and-forget, like `click`).
+    pub fn vote(&self, uuid: &str) {
+        if !valid_uuid(uuid) {
+            return;
+        }
+        let url = format!("{FALLBACK}/json/vote/{uuid}");
+        std::thread::spawn(move || {
+            let _ = net::get(&url, &options(Duration::from_secs(4)));
+        });
+    }
+    /// Most played (default) or most voted stations right now.
+    pub fn top(&self, order: &str, limit: usize) -> Result<Vec<Station>, String> {
+        if !matches!(order, "clickcount" | "votes") {
+            return Err("Invalid order".into());
+        }
+        let limit = limit.clamp(1, 500);
+        self.fetch(&endpoint_top(order, limit), limit, None).map(normalize)
+    }
+    /// Genre/tag counts for the browse list.
+    pub fn tags(&self) -> Result<Vec<TagCount>, String> {
+        self.fetch("/json/tags?order=stationcount&reverse=true&hidebroken=true&limit=100", 100, None)
+            .map(|rows| parse_tag_counts(&rows))
+    }
+    /// Language counts for the browse list.
+    pub fn languages(&self) -> Result<Vec<TagCount>, String> {
+        self.fetch("/json/languages?order=stationcount&reverse=true&hidebroken=true&limit=100", 100, None)
+            .map(|rows| parse_tag_counts(&rows))
+    }
+    /// Stations carrying one tag, most clicked first.
+    pub fn by_tag(&self, tag: &str) -> Result<Vec<Station>, String> {
+        self.fetch(&endpoint_search_limit("tag", tag, 80), 80, None).map(normalize)
+    }
+    /// Stations broadcasting in one language, most clicked first.
+    pub fn by_language(&self, language: &str) -> Result<Vec<Station>, String> {
+        self.fetch(&endpoint_search_limit("language", language, 80), 80, None).map(normalize)
+    }
+    /// Stations sharing the first tag of `station` (the "more like this" list and the
+    /// reconnect fallback source). Empty when the station has no usable tag.
+    pub fn more_like(&self, station: &Station) -> Result<Vec<Station>, String> {
+        let tag = station.tags.split(',').map(str::trim).find(|t| !t.is_empty()).unwrap_or("");
+        if tag.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.by_tag(tag).map(|rows| rows.into_iter().filter(|s| s.uuid != station.uuid).collect())
+    }
     fn fetch(&self, endpoint: &str, max: usize, deadline: Option<Instant>) -> Result<Vec<Value>, String> {
         request(&discover(), endpoint, max, deadline)
     }
@@ -206,6 +251,39 @@ fn endpoint_country(code: &str) -> String {
         &[("hidebroken", "true"), ("order", "clickcount"), ("reverse", "true"), ("limit", "25")],
     )
 }
+#[derive(Clone, Debug, PartialEq)]
+pub struct TagCount {
+    pub name: String,
+    pub count: u64,
+}
+
+fn parse_tag_counts(rows: &[Value]) -> Vec<TagCount> {
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Vec::new();
+    for row in rows {
+        let name = text(row, "name", 120, false);
+        if name.is_empty() || !seen.insert(name.clone()) {
+            continue;
+        }
+        result.push(TagCount { name, count: number(row, "stationcount").unwrap_or(0.0) as u64 });
+    }
+    result
+}
+
+fn endpoint_top(order: &str, limit: usize) -> String {
+    query(
+        "/json/stations/search",
+        &[("hidebroken", "true"), ("order", order), ("reverse", "true"), ("limit", &limit.to_string())],
+    )
+}
+
+fn endpoint_search_limit(key: &str, value: &str, limit: usize) -> String {
+    query(
+        "/json/stations/search",
+        &[(key, value), ("hidebroken", "true"), ("order", "clickcount"), ("reverse", "true"), ("limit", &limit.to_string())],
+    )
+}
+
 fn endpoint_search(key: &str, value: &str) -> String {
     query(
         "/json/stations/search",
@@ -551,6 +629,30 @@ mod tests {
         assert!(!mirror_name("api.radio-browser.info"));
         assert!(!mirror_name("bad_.api.radio-browser.info"));
         assert!(!mirror_name("a.api.radio-browser.info.evil"));
+    }
+    #[test]
+    fn f7_endpoints_and_tag_counts() {
+        assert_eq!(
+            endpoint_top("votes", 50),
+            "/json/stations/search?hidebroken=true&order=votes&reverse=true&limit=50"
+        );
+        assert_eq!(
+            endpoint_search_limit("language", "português", 80),
+            "/json/stations/search?language=portugu%C3%AAs&hidebroken=true&order=clickcount&reverse=true&limit=80"
+        );
+        let counts = parse_tag_counts(&[
+            json!({"name": "jazz", "stationcount": 120}),
+            json!({"name": "jazz", "stationcount": 999}),
+            json!({"name": "", "stationcount": 3}),
+            json!({"name": "rock", "stationcount": "45"}),
+        ]);
+        assert_eq!(
+            counts,
+            vec![
+                TagCount { name: "jazz".into(), count: 120 },
+                TagCount { name: "rock".into(), count: 45 },
+            ]
+        );
     }
     #[test]
     fn response_requires_one_bounded_array() {

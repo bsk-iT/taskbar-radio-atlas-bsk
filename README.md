@@ -21,9 +21,9 @@ Rádios ao vivo do mundo inteiro, direto da barra de tarefas do Windows 11: um w
 | Parte | Conteúdo |
 |---|---|
 | Núcleo | API do Radio Browser, mapa embutido, estado salvo |
-| Player | MP3, AAC/AAC+, Ogg Opus e Vorbis; títulos ICY; volume, saída de áudio, teclas de mídia |
+| Player | MP3, AAC/AAC+, Ogg Opus e Vorbis; títulos ICY; volume, saída de áudio, teclas de mídia; opcionais no menu da barra: reconectar ao cair, dormir em 30 min (fade), gravar stream; scrobble ListenBrainz com `--listenbrainz <token>` |
 | Globo | Direct2D com inércia, zoom de 0,72× a 24×, pouso na estação mais próxima, temas claro e escuro |
-| Painel | letreiro BSK RADIO, globo compacto, busca, abas Mundo/Favoritos/Recentes, lista, player, logo da estação, saída de áudio, atalhos, tema claro ou escuro da barra do Windows nas cores BSK |
+| Painel | letreiro BSK RADIO, globo compacto, busca, abas Mundo/Top/Gêneros/Idiomas/Favoritos/Recentes (gênero/idioma abrem as estações deles), lista, player, logo da estação tingindo o destaque, página da estação no menu da barra, saída de áudio, atalhos, tema claro ou escuro da barra do Windows nas cores BSK |
 | Barra | widget com equalizador e nome da rádio, bandeja como alternativa, iniciar com o Windows, diagnóstico |
 
 ## Uso
@@ -59,6 +59,13 @@ O painel e o menu abrem afastados da barra, junto ao widget ou ao ícone da band
 taskbar-radio-atlas-bsk.exe --startup    inicia na barra sem abrir o painel
 taskbar-radio-atlas-bsk.exe --quit       fecha a instância aberta
 taskbar-radio-atlas-bsk.exe --list world | random | country <CC> | search <texto>
+taskbar-radio-atlas-bsk.exe --top [clicks|votes]
+taskbar-radio-atlas-bsk.exe --tags | --languages
+taskbar-radio-atlas-bsk.exe --more-like <uuid>
+taskbar-radio-atlas-bsk.exe --vote <uuid>
+taskbar-radio-atlas-bsk.exe --export <path>     favoritos em M3U
+taskbar-radio-atlas-bsk.exe --import <path>     importar favoritos (M3U ou JSON)
+taskbar-radio-atlas-bsk.exe --listenbrainz <token|--off>
 taskbar-radio-atlas-bsk.exe --state
 taskbar-radio-atlas-bsk.exe --bench
 ```

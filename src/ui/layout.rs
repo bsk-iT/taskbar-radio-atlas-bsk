@@ -141,7 +141,7 @@ pub struct Layout {
     pub hint: Rect,
     pub count: Rect,
     pub tabs_bar: Rect,
-    pub tabs: [Rect; 3],
+    pub tabs: Vec<Rect>,
     pub list: Rect,
     pub player: Rect,
     pub logo: Rect,
@@ -161,7 +161,7 @@ pub struct Layout {
 impl Layout {
     /// Top to bottom: lettering, search and random, the compact globe, tabs, list, player.
     /// `tab_widths` are the measured tab label widths; `track` says whether a track line shows.
-    pub fn new(width: f32, height: f32, tab_widths: [f32; 3], count_width: f32, track: bool) -> Self {
+    pub fn new(width: f32, height: f32, tab_widths: &[f32], count_width: f32, track: bool) -> Self {
         let mut l = Layout { width, height, ..Default::default() };
         let header_h = EDGE + TITLE_H + SM + CONTROL + EDGE;
         l.header = Rect::new(0.0, 0.0, width, header_h);
@@ -200,11 +200,14 @@ impl Layout {
         }
 
         l.tabs_bar = Rect::new(0.0, l.map.bottom(), width, tabs_h);
-        let tab_pad = 14.0;
+        // Six tabs in the compact panel: shrink the padding before the labels ever wrap.
+        let labels_w: f32 = tab_widths.iter().sum();
+        let tab_pad = ((width - EDGE * 2.0 - labels_w) / (tab_widths.len().max(1) as f32) / 2.0).clamp(5.0, 14.0);
         let mut x = EDGE;
-        for (i, w) in tab_widths.iter().enumerate() {
-            l.tabs[i] = Rect::new(x, l.tabs_bar.y, w + tab_pad * 2.0, tabs_h);
-            x += w + tab_pad * 2.0;
+        for w in tab_widths {
+            let w = w + tab_pad * 2.0;
+            l.tabs.push(Rect::new(x, l.tabs_bar.y, w, tabs_h));
+            x += w;
         }
         l.list = Rect::new(0.0, l.tabs_bar.bottom(), width, (l.player.y - l.tabs_bar.bottom()).max(0.0));
 
@@ -296,7 +299,7 @@ mod tests {
     #[test]
     fn lettering_row_keeps_the_globe_and_list_sizes() {
         // 640 without the row: globe 230.4, list = whatever was left; the row adds exactly 36.
-        let l = Layout::new(420.0, 676.0, [40.0, 60.0, 50.0], 70.0, false);
+        let l = Layout::new(420.0, 676.0, &[40.0, 60.0, 50.0], 70.0, false);
         assert!((l.map.h - 640.0 * 0.36).abs() < 0.01);
         assert_eq!(l.header.h, CONTROL + EDGE * 2.0 + TITLE_H + SM);
     }
@@ -304,14 +307,14 @@ mod tests {
     #[test]
     fn lettering_rows_align_and_fit_the_header() {
         assert!(LOGO_ROWS.iter().all(|row| row.len() == LOGO_ROWS[0].len()));
-        let l = Layout::new(420.0, 676.0, [40.0, 60.0, 50.0], 70.0, false);
+        let l = Layout::new(420.0, 676.0, &[40.0, 60.0, 50.0], 70.0, false);
         assert!(l.title.right() <= l.random.right() && l.title.bottom() < l.search.y);
         assert_eq!(l.search.bottom() + EDGE, l.header.bottom());
     }
 
     #[test]
     fn stacks_globe_tabs_list_and_player() {
-        let l = Layout::new(420.0, 640.0, [40.0, 60.0, 50.0], 70.0, false);
+        let l = Layout::new(420.0, 640.0, &[40.0, 60.0, 50.0], 70.0, false);
         assert_eq!(l.map.y, l.header.bottom());
         assert_eq!(l.tabs_bar.y, l.map.bottom());
         assert_eq!(l.list.y, l.tabs_bar.bottom());
@@ -319,12 +322,12 @@ mod tests {
         assert_eq!(l.player.bottom(), 640.0);
         assert!(l.globe.h >= 160.0 - EDGE * 2.0 && l.list.h >= ROW * 2.0);
         // A short panel keeps the list over the globe.
-        let l = Layout::new(420.0, 480.0, [40.0, 60.0, 50.0], 70.0, true);
+        let l = Layout::new(420.0, 480.0, &[40.0, 60.0, 50.0], 70.0, true);
         assert!(l.list.h >= ROW * 2.0 - 0.5);
         assert_eq!(l.row_at(l.list.y + 10.0, ROW * 2.0, 10), Some(2));
         assert_eq!(l.row_at(l.list.y + 10.0, 0.0, 0), None);
         // Too short for the globe: it and its captions go, nothing lands in the header.
-        let l = Layout::new(420.0, 264.0, [40.0, 60.0, 50.0], 70.0, false);
+        let l = Layout::new(420.0, 264.0, &[40.0, 60.0, 50.0], 70.0, false);
         assert_eq!(l.map.h, 0.0);
         assert!(l.globe.w == 0.0 && l.hint.w == 0.0 && l.count.w == 0.0);
         assert_eq!(l.tabs_bar.y, l.header.bottom());
@@ -333,7 +336,7 @@ mod tests {
 
     #[test]
     fn output_menu_stays_inside_the_panel() {
-        let l = Layout::new(420.0, 640.0, [40.0, 60.0, 50.0], 70.0, true);
+        let l = Layout::new(420.0, 640.0, &[40.0, 60.0, 50.0], 70.0, true);
         let (menu, list) = l.output_menu(40);
         assert!(menu.x >= 0.0 && menu.right() <= 420.0 && menu.y >= l.body.y);
         assert!(menu.bottom() <= l.output.y);
