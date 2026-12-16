@@ -237,10 +237,14 @@ impl Client {
         Ok(value)
     }
 
-    /// Search YouTube Music (songs first filter when `songs_only`).
+    /// Raw search response (spike debug; `search` parses this).
+    pub fn search_response(&self, query: &str) -> Result<Value, String> {
+        self.post_music("search", json!({ "query": query }))
+    }
+
+    /// Search YouTube Music and parse the song rows.
     pub fn search(&self, query: &str) -> Result<Vec<Track>, String> {
-        let response = self.post_music("search", json!({ "query": query }))?;
-        Ok(parse_search_tracks(&response))
+        Ok(parse_search_tracks(&self.search_response(query)?))
     }
 
     /// Raw browse response (page shapes are parsed by consumers later; F9 keeps the value).

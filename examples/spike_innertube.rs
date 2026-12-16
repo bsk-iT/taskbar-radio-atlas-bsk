@@ -20,8 +20,14 @@ fn run() -> Result<(), String> {
     let video_id = args.get(1).map(String::as_str).unwrap_or("dQw4w9WgXcQ");
     let client = Client::new();
 
-    let tracks = client.search(query)?;
+    let raw = client.search_response(query)?;
+    let tracks = taskbar_radio_atlas_bsk::yt::parse_search_tracks(&raw);
     println!("RESULT search_tracks={}", tracks.len());
+    if tracks.is_empty() {
+        let keys: Vec<&String> = raw.as_object().map(|m| m.keys().collect()).unwrap_or_default();
+        let head: String = raw.to_string().chars().take(900).collect::<String>().replace('\n', " ");
+        println!("RESULT debug_keys={keys:?} head={head}");
+    }
     let Some(first) = tracks.first() else {
         return Err("busca sem resultados".into());
     };
