@@ -543,7 +543,8 @@ mod tests {
 
     #[test]
     fn visitor_shape_and_sw_data() {
-        assert!(is_visitor_data("CgUVAAIQLg=="));
+        assert!(is_visitor_data(&format!("Cg{}", "A".repeat(40))));
+        assert!(!is_visitor_data("CgUVAAIQLg=="));
         assert!(!is_visitor_data("short"));
         assert!(!is_visitor_data("XgUVAAIQLgAAAAAAAAAAAAAAA"));
         let body = ")]}'\n[{\"x\":[\"noise\", \"Cg1234567890abcdefghijklmnopqrstuvwxyzABCD\"]}]";
