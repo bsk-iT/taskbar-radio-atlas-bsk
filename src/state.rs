@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Map, Value};
 
-use crate::{model::{self, Station}, paths};
+use crate::{
+    model::{self, Station},
+    paths,
+};
 
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -133,7 +136,8 @@ impl StateStore {
                         || item.get("url").and_then(Value::as_str) == Some(station.url.as_str())
                 });
                 if !exists && favorites.len() < 500 {
-                    favorites.push(serde_json::to_value(station).map_err(|_| StateError::InvalidInput("invalid station"))?);
+                    favorites
+                        .push(serde_json::to_value(station).map_err(|_| StateError::InvalidInput("invalid station"))?);
                 }
             }
             Ok(())

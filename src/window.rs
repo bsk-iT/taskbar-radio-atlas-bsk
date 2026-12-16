@@ -18,7 +18,7 @@ use taskbar_radio_atlas_bsk::{
     smtc::{Button, MediaControls},
     state::StateStore,
     ui::{
-        atlas::{Atlas, Effect, Mode, Request, browse_station},
+        atlas::{browse_station, Atlas, Effect, Mode, Request},
         draw::{color, d2d, glyph, Align, Canvas, Fonts},
         globe::{Camera, Cursor, Event, Globe},
         globe_paint::{target_properties, GlobePainter},
@@ -42,7 +42,9 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETCUEBANNER, EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{SHAppBarMessage, ShellExecuteW, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETTASKBARPOS, APPBARDATA};
+use windows::Win32::UI::Shell::{
+    SHAppBarMessage, ShellExecuteW, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETTASKBARPOS, APPBARDATA,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_STATUS: u32 = WM_APP + 1;
@@ -364,9 +366,7 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
     std::thread::spawn(|| {
         if let Ok(store) = StateStore::new() {
             match taskbar_radio_atlas_bsk::update::maybe_check(&store) {
-                Ok(Some(release)) => {
-                    crate::diag::event("update", format!("nova versão {} disponível", release.tag))
-                }
+                Ok(Some(release)) => crate::diag::event("update", format!("nova versão {} disponível", release.tag)),
                 Ok(None) => {}
                 Err(e) => crate::diag::event("update", format!("checagem falhou: {e}")),
             }
@@ -858,9 +858,9 @@ impl App {
                             Request::Tags => client
                                 .tags()
                                 .map(|rows| rows.into_iter().map(|r| browse_station(&r.name, r.count, true)).collect()),
-                            Request::Languages => client
-                                .languages()
-                                .map(|rows| rows.into_iter().map(|r| browse_station(&r.name, r.count, false)).collect()),
+                            Request::Languages => client.languages().map(|rows| {
+                                rows.into_iter().map(|r| browse_station(&r.name, r.count, false)).collect()
+                            }),
                             Request::ByTag(tag) => client.by_tag(tag),
                             Request::ByLanguage(language) => client.by_language(language),
                         };
@@ -1024,11 +1024,7 @@ impl App {
     // ---- player ----
 
     fn saved_flags(&self) -> (bool, bool) {
-        self.store
-            .as_ref()
-            .and_then(|s| s.load().ok())
-            .map(|s| (s.reconnect, s.recording))
-            .unwrap_or((false, false))
+        self.store.as_ref().and_then(|s| s.load().ok()).map(|s| (s.reconnect, s.recording)).unwrap_or((false, false))
     }
 
     /// ListenBrainz: a new ICY title closes the previous listen (30 s+) and opens `playing_now`.
@@ -1048,8 +1044,13 @@ impl App {
         }
         let now = Instant::now();
         let epoch = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let previous =
-            self.last_track.replace(LastTrack { key, artist: parts.artist.clone(), title: parts.title.clone(), since: now, epoch });
+        let previous = self.last_track.replace(LastTrack {
+            key,
+            artist: parts.artist.clone(),
+            title: parts.title.clone(),
+            since: now,
+            epoch,
+        });
         let Some(token) =
             self.store.as_ref().and_then(|s| s.load().ok()).map(|s| s.listenbrainz_token).filter(|t| !t.is_empty())
         else {
@@ -1060,7 +1061,13 @@ impl App {
             if ms >= 30_000 {
                 scrobble::listened(
                     &token,
-                    Listen { artist: prev.artist, track: prev.title, album: None, listened_at: prev.epoch, duration_ms: Some(ms) },
+                    Listen {
+                        artist: prev.artist,
+                        track: prev.title,
+                        album: None,
+                        listened_at: prev.epoch,
+                        duration_ms: Some(ms),
+                    },
                 );
             }
         }

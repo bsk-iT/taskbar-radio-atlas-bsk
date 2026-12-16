@@ -21,12 +21,14 @@ fn parse_release(body: &[u8]) -> Option<Release> {
     let tag = value.get("tag_name")?.as_str()?.to_owned();
     let assets = value.get("assets")?.as_array()?;
     let url_of = |name: Option<&str>| -> Option<String> {
-        assets.iter().find(|a| match (a.get("name").and_then(Value::as_str), name) {
-            (Some(n), Some(want)) => n == want,
-            (Some(n), None) => n.ends_with(".exe"),
-            _ => false,
-        })
-        .and_then(|a| a.get("browser_download_url")?.as_str().map(str::to_owned))
+        assets
+            .iter()
+            .find(|a| match (a.get("name").and_then(Value::as_str), name) {
+                (Some(n), Some(want)) => n == want,
+                (Some(n), None) => n.ends_with(".exe"),
+                _ => false,
+            })
+            .and_then(|a| a.get("browser_download_url")?.as_str().map(str::to_owned))
     };
     let exe_url = url_of(Some("taskbar-radio-atlas-bsk.exe")).or_else(|| url_of(None))?;
     Some(Release { tag, exe_url, sha_url: url_of(Some("SHA256SUMS.txt")) })

@@ -675,10 +675,7 @@ unsafe fn menu_anchor(controller: HWND, point: POINT) -> (i32, i32, TRACK_POPUP_
 }
 
 fn saved_flag(reconnect: bool) -> bool {
-    StateStore::new()
-        .and_then(|s| s.load())
-        .map(|s| if reconnect { s.reconnect } else { s.recording })
-        .unwrap_or(false)
+    StateStore::new().and_then(|s| s.load()).map(|s| if reconnect { s.reconnect } else { s.recording }).unwrap_or(false)
 }
 
 unsafe fn show_menu(controller: HWND, point: Option<POINT>) {

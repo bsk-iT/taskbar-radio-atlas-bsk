@@ -367,11 +367,24 @@ mod tests {
     #[test]
     fn transfer_m3u_and_json() {
         let rows = vec![
-            Station { uuid: "u1".into(), name: "Rádio Um".into(), url: "https://a.example/stream".into(), ..Default::default() },
-            Station { uuid: "u2".into(), name: "Rádio Dois".into(), url: "http://b.example:8000/x".into(), ..Default::default() },
+            Station {
+                uuid: "u1".into(),
+                name: "Rádio Um".into(),
+                url: "https://a.example/stream".into(),
+                ..Default::default()
+            },
+            Station {
+                uuid: "u2".into(),
+                name: "Rádio Dois".into(),
+                url: "http://b.example:8000/x".into(),
+                ..Default::default()
+            },
         ];
         let m3u = stations_to_m3u(&rows);
-        assert_eq!(m3u, "#EXTM3U\n#EXTINF:-1,Rádio Um\nhttps://a.example/stream\n#EXTINF:-1,Rádio Dois\nhttp://b.example:8000/x\n");
+        assert_eq!(
+            m3u,
+            "#EXTM3U\n#EXTINF:-1,Rádio Um\nhttps://a.example/stream\n#EXTINF:-1,Rádio Dois\nhttp://b.example:8000/x\n"
+        );
         let back = parse_m3u(&m3u);
         assert_eq!(back.len(), 2);
         assert_eq!((back[0].name.as_str(), back[0].url.as_str()), ("Rádio Um", "https://a.example/stream"));

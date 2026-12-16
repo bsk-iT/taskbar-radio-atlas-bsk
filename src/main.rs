@@ -86,12 +86,10 @@ fn run(args: &[&str]) -> Result<(), String> {
         ["--list", "search", text @ ..] if !text.is_empty() => client.search(&text.join(" ")),
         ["--top"] | ["--top", "clicks"] => client.top("clickcount", 100),
         ["--top", "votes"] => client.top("votes", 100),
-        ["--more-like", uuid] => client
-            .resolve(uuid)
-            .and_then(|rows| match rows.into_iter().next() {
-                Some(station) => client.more_like(&station),
-                None => Err("Estação não encontrada".into()),
-            }),
+        ["--more-like", uuid] => client.resolve(uuid).and_then(|rows| match rows.into_iter().next() {
+            Some(station) => client.more_like(&station),
+            None => Err("Estação não encontrada".into()),
+        }),
         ["--vote", uuid] => {
             client.vote(uuid);
             println!("voto registrado para {uuid}");
@@ -123,7 +121,10 @@ fn run(args: &[&str]) -> Result<(), String> {
         }
         ["--listenbrainz", token] => {
             let user = scrobble::validate_token(token)?;
-            StateStore::new().map_err(|e| e.to_string())?.set_listenbrainz_token(token.trim()).map_err(|e| e.to_string())?;
+            StateStore::new()
+                .map_err(|e| e.to_string())?
+                .set_listenbrainz_token(token.trim())
+                .map_err(|e| e.to_string())?;
             println!("ListenBrainz ligado para {user}");
             return Ok(());
         }

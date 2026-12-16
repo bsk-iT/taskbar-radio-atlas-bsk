@@ -108,7 +108,8 @@ fn queue_path() -> Option<PathBuf> {
 fn load_queue() -> Vec<Listen> {
     let Some(path) = queue_path() else { return Vec::new() };
     let Ok(bytes) = fs::read(&path) else { return Vec::new() };
-    serde_json::from_slice::<Vec<Listen>>(&bytes).map_or_else(|_| Vec::new(), |rows| rows.into_iter().take(MAX_QUEUED).collect())
+    serde_json::from_slice::<Vec<Listen>>(&bytes)
+        .map_or_else(|_| Vec::new(), |rows| rows.into_iter().take(MAX_QUEUED).collect())
 }
 
 fn save_queue(queue: &[Listen]) {

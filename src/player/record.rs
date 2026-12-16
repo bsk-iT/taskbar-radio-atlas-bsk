@@ -16,7 +16,12 @@ pub struct Recorder {
 
 impl Recorder {
     pub fn new() -> Option<Self> {
-        crate::paths::data_dir().map(|dir| Self { dir: dir.join("recordings"), file: None, path: None, codec_ext: None })
+        crate::paths::data_dir().map(|dir| Self {
+            dir: dir.join("recordings"),
+            file: None,
+            path: None,
+            codec_ext: None,
+        })
     }
 
     /// Append one network chunk; opens the file lazily on the first chunk of a play.
@@ -57,11 +62,17 @@ impl Drop for Recorder {
 
 /// Windows-forbidden filename chars (and controls) become `_`; result is bounded and trimmed.
 pub fn sanitize(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c })
-        .take(60)
-        .collect();
+    let cleaned: String =
+        name.chars()
+            .map(|c| {
+                if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .take(60)
+            .collect();
     let cleaned = cleaned.trim().trim_matches('.').trim();
     if cleaned.is_empty() {
         "estacao".to_owned()
@@ -130,10 +141,8 @@ mod tests {
         rec.offer("Minha Rádio", b"def").unwrap();
         rec.set_codec("mp3");
         rec.close();
-        let names: Vec<String> = fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
+        let names: Vec<String> =
+            fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(names.len(), 1);
         assert!(names[0].ends_with(".mp3"), "{names:?}");
         assert!(names[0].contains("Minha Rádio"), "{names:?}");

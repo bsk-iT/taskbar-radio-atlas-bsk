@@ -445,24 +445,22 @@ impl Engine {
                 self.failure = None;
                 self.start();
             }
-            Command::Fallback(gen, station) if gen == self.generation && self.session.is_none() => {
-                match station {
-                    Some(station) => {
-                        if let Some(slot) = self.queue.get_mut(self.position) {
-                            *slot = station;
-                        }
-                        self.attempts = 0;
-                        self.fallback_used = true;
-                        self.failure = None;
-                        self.start();
+            Command::Fallback(gen, station) if gen == self.generation && self.session.is_none() => match station {
+                Some(station) => {
+                    if let Some(slot) = self.queue.get_mut(self.position) {
+                        *slot = station;
                     }
-                    None => {
-                        let message = if self.loaded { DISCONNECTED } else { UNPLAYABLE };
-                        self.failure = Some((message.into(), String::new()));
-                        self.loaded = false;
-                    }
+                    self.attempts = 0;
+                    self.fallback_used = true;
+                    self.failure = None;
+                    self.start();
                 }
-            }
+                None => {
+                    let message = if self.loaded { DISCONNECTED } else { UNPLAYABLE };
+                    self.failure = Some((message.into(), String::new()));
+                    self.loaded = false;
+                }
+            },
             Command::SleepTick(..) | Command::SleepReached(..) | Command::Retry(..) | Command::Fallback(..) => {}
             Command::Title(id, title) if current(id, &self.session) => self.title = title,
             Command::Loaded(id) if current(id, &self.session) => {
@@ -682,32 +680,33 @@ unsafe fn play_station(id: u64, station: &Station, control: &Control, events: &S
     let rec_thread = recorder.clone();
     thread::Builder::new()
         .name("radio-network".into())
-        .spawn(move || { loop {
-            let mut chunk = vec![0; 16384];
-            match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    chunk.truncate(n);
-                    if rec_settings.recording.load(Relaxed) {
-                        if let Some(rec) = &rec_thread {
-                            let _ = rec.lock().unwrap().offer(&rec_name, &chunk);
+        .spawn(move || {
+            loop {
+                let mut chunk = vec![0; 16384];
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        chunk.truncate(n);
+                        if rec_settings.recording.load(Relaxed) {
+                            if let Some(rec) = &rec_thread {
+                                let _ = rec.lock().unwrap().offer(&rec_name, &chunk);
+                            }
+                        }
+                        if tx.send(Ok(chunk)).is_err() {
+                            break;
                         }
                     }
-                    if tx.send(Ok(chunk)).is_err() {
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
                         break;
                     }
                 }
-                Err(e) => {
-                    let _ = tx.send(Err(e.to_string()));
-                    break;
-                }
             }
-        }
-        if let Some(rec) = &rec_thread {
-            rec.lock().unwrap().close();
-        }
-    })
-    .map_err(|e| e.to_string())?;
+            if let Some(rec) = &rec_thread {
+                rec.lock().unwrap().close();
+            }
+        })
+        .map_err(|e| e.to_string())?;
     let mut demux = Demuxer::new(ChannelReader::new(rx), title).map_err(|e| e.to_string())?;
     let mut decoder: Option<Decoder> = None;
     let mut speaker = Speaker { control, output: None, epoch: 0, checked: Instant::now() };

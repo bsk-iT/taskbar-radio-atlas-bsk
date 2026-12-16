@@ -280,7 +280,13 @@ fn endpoint_top(order: &str, limit: usize) -> String {
 fn endpoint_search_limit(key: &str, value: &str, limit: usize) -> String {
     query(
         "/json/stations/search",
-        &[(key, value), ("hidebroken", "true"), ("order", "clickcount"), ("reverse", "true"), ("limit", &limit.to_string())],
+        &[
+            (key, value),
+            ("hidebroken", "true"),
+            ("order", "clickcount"),
+            ("reverse", "true"),
+            ("limit", &limit.to_string()),
+        ],
     )
 }
 
@@ -648,10 +654,7 @@ mod tests {
         ]);
         assert_eq!(
             counts,
-            vec![
-                TagCount { name: "jazz".into(), count: 120 },
-                TagCount { name: "rock".into(), count: 45 },
-            ]
+            vec![TagCount { name: "jazz".into(), count: 120 }, TagCount { name: "rock".into(), count: 45 },]
         );
     }
     #[test]
