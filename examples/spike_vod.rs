@@ -66,7 +66,7 @@ fn run() -> std::result::Result<(), String> {
         let channels = native.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).map_err(hr)?;
         let subtype = native.GetGUID(&MF_MT_SUBTYPE).map_err(hr)?;
         println!("RESULT native_subtype={subtype:?} rate={rate} channels={channels}");
-        let mut out = MFCreateMediaType().map_err(hr)?;
+        let out = MFCreateMediaType().map_err(hr)?;
         out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(hr)?;
         out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float).map_err(hr)?;
         out.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate).map_err(hr)?;
@@ -121,7 +121,7 @@ fn read_some(reader: &IMFSourceReader, max: usize) -> std::result::Result<Reads,
         unsafe {
             reader.ReadSample(0, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).map_err(hr)?;
         }
-        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             break;
         }
         let Some(sample) = sample else { continue };
@@ -145,7 +145,8 @@ fn seek(reader: &IMFSourceReader, seconds: u64) -> std::result::Result<(), Strin
     // SourceReader positions are in 100ns units.
     let position = windows::core::PROPVARIANT::from((seconds * 10_000_000) as i64);
     unsafe {
-        reader.SetCurrentPosition(&MF_TIME_FORMAT_100NS_UNIT, &position).map_err(hr)?;
+        // Null time format = the default 100ns units, same unit as the position below.
+        reader.SetCurrentPosition(std::ptr::null(), &position).map_err(hr)?;
     }
     // Drain the sample still stamped before the seek point, like players do after a flush.
     let _ = read_some(reader, 1)?;
