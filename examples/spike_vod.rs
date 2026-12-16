@@ -145,7 +145,7 @@ fn seek(reader: &IMFSourceReader, seconds: u64) -> std::result::Result<(), Strin
     // SourceReader positions are in 100ns units. MF_TIME_FORMAT_100NS_UNIT as a literal GUID
     // (00000002-0000-0010-8000-00AA00389B71); the constant is not exported by windows 0.58 here.
     let position = windows::core::PROPVARIANT::from((seconds * 10_000_000) as i64);
-    let format = windows::core::GUID::from_u128(0x0000_0002_0000_0010_8000_00AA_0038_9B71);
+    let format = windows::core::GUID { data1: 2, data2: 0, data3: 0x10, data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71] };
     println!("RESULT seeking_to_s={seconds}");
     unsafe {
         reader.SetCurrentPosition(&format, &position).map_err(hr)?;
