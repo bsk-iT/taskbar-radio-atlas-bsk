@@ -142,14 +142,18 @@ fn read_some(reader: &IMFSourceReader, max: usize) -> std::result::Result<Reads,
 }
 
 fn seek(reader: &IMFSourceReader, seconds: u64) -> std::result::Result<(), String> {
-    // SourceReader positions are in 100ns units.
+    // SourceReader positions are in 100ns units. MF_TIME_FORMAT_100NS_UNIT as a literal GUID
+    // (00000002-0000-0010-8000-00AA00389B71); the constant is not exported by windows 0.58 here.
     let position = windows::core::PROPVARIANT::from((seconds * 10_000_000) as i64);
+    let format = windows::core::GUID::from_u128(0x0000_0002_0000_0010_8000_00AA_0038_9B71);
+    println!("RESULT seeking_to_s={seconds}");
     unsafe {
-        // Null time format = the default 100ns units, same unit as the position below.
-        reader.SetCurrentPosition(std::ptr::null(), &position).map_err(hr)?;
+        reader.SetCurrentPosition(&format, &position).map_err(hr)?;
     }
+    println!("RESULT seek_call_returned");
     // Drain the sample still stamped before the seek point, like players do after a flush.
-    let _ = read_some(reader, 1)?;
+    let drain = read_some(reader, 1)?;
+    println!("RESULT seek_drain samples={} first_ts_s={:.3}", drain.samples, drain.first_ts as f64 / 10_000_000.0);
     Ok(())
 }
 
