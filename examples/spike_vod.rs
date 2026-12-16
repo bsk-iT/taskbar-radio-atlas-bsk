@@ -115,13 +115,13 @@ struct Reads {
 fn read_some(reader: &IMFSourceReader, max: usize) -> std::result::Result<Reads, String> {
     let mut out = Reads { samples: 0, bytes: 0, first_ts: 0 };
     while out.samples < max {
-        let mut flags = MF_SOURCE_READER_FLAG(0);
+        let mut flags = 0u32;
         let mut ts: i64 = 0;
         let mut sample: Option<IMFSample> = None;
         unsafe {
             reader.ReadSample(0, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).map_err(hr)?;
         }
-        if flags & MF_SOURCE_READERF_ENDOFSTREAM != MF_SOURCE_READER_FLAG(0) {
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
             break;
         }
         let Some(sample) = sample else { continue };
@@ -145,7 +145,7 @@ fn seek(reader: &IMFSourceReader, seconds: u64) -> std::result::Result<(), Strin
     // SourceReader positions are in 100ns units.
     let position = windows::core::PROPVARIANT::from((seconds * 10_000_000) as i64);
     unsafe {
-        reader.SetCurrentPosition(0, Some(&position)).map_err(hr)?;
+        reader.SetCurrentPosition(&MF_TIME_FORMAT_100NS_UNIT, &position).map_err(hr)?;
     }
     // Drain the sample still stamped before the seek point, like players do after a flush.
     let _ = read_some(reader, 1)?;
