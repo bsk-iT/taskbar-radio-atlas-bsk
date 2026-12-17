@@ -354,7 +354,7 @@ impl Atlas {
         if self.mode() != Mode::TrackSearch {
             self.set_list(Mode::TrackSearch, Vec::new(), false);
         }
-        self.start_fetch(Request::TrackSearch(query))
+        self.start_fetch(Request::TrackSearch(query)).into_iter().collect()
     }
 
     /// Open the Músicas tab: reuse the box text when there is one, otherwise an empty teach state.
