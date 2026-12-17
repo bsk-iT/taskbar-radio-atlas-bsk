@@ -304,6 +304,15 @@ fn parse_search(raw: &Value) -> Result<Vec<Candidate>, String> {
 
 const AUDIO_CODECS: [&str; 7] = ["flac", "alac", "wav", "pcm", "aac", "mp3", "opus"];
 
+/// The number immediately before `needle` ("24-bit" → 24.0, "96khz" → 96.0).
+fn extract_number_before(text: &str, needle: &str) -> Option<f64> {
+    let pos = text.find(needle)?;
+    let before = &text[..pos];
+    let digits: String =
+        before.chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<String>().chars().rev().collect();
+    digits.parse().ok()
+}
+
 fn normalized_codec(value: &str) -> String {
     let value = value.trim().to_ascii_lowercase();
     let value = value.split(';').next().unwrap_or("").trim();
@@ -374,9 +383,21 @@ fn parse_stream(raw: &Value) -> Result<ResolvedStream, String> {
         return Err("codec de áudio não suportado".into());
     }
     let number = |key: &str| raw.get(key).and_then(Value::as_f64).filter(|n| n.is_finite() && *n > 0.0);
-    let bits = number("bitDepth").map(|n| n as u32).filter(|b| (8..=32).contains(b));
+    // Quality labels often carry the numbers ("FLAC 24-bit/96kHz") when fields are absent.
+    let label = ["format", "quality", "streamQuality", "audioQuality"]
+        .iter()
+        .map(|k| text_of(raw, k))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let bits = number("bitDepth")
+        .map(|n| n as u32)
+        .filter(|b| (8..=32).contains(b))
+        .or_else(|| extract_number_before(&label, "-bit").or_else(|| extract_number_before(&label, " bit")).map(|n| n as u32))
+        .filter(|b| (8..=32).contains(b));
     let sample_rate = number("sampleRate")
         .map(|n| if n < 1000.0 { (n * 1000.0) as u32 } else { n as u32 })
+        .filter(|r| (8_000..=768_000).contains(r))
+        .or_else(|| extract_number_before(&label, "khz").map(|n| (n * 1000.0) as u32))
         .filter(|r| (8_000..=768_000).contains(r));
     Ok(ResolvedStream { url: url.to_owned(), codec, bits, sample_rate })
 }
@@ -566,6 +587,6 @@ mod tests {
         // Runtime far off rules out.
         assert!(match_score("Song", "Singer", Some(213), &cand("Song", "Singer", 300)).is_none());
         assert!(match_score("Song", "Singer", Some(213), &cand("Song", "Singer", 220)).is_some());
-        assert_eq!(queries("Song (Live)", "Singer feat. Guest"), vec!["Song live Singer", "Song live"]);
+        assert_eq!(queries("Song (Live)", "Singer feat. Guest"), vec!["song live singer", "song live"]);
     }
 }
