@@ -760,7 +760,14 @@ impl Engine {
             reconnecting: self.reconnect && self.attempts > 0 && self.session.is_none(),
             recording: self.settings.recording.load(Relaxed),
             position_secs: self.settings.position_secs.load(Relaxed),
-            duration_secs: if running { self.durations.get(self.position).copied().flatten() } else { None },
+            duration_secs: if running {
+                self.durations.get(self.position).copied().flatten().or_else(|| {
+                    let d = self.settings.duration_hint.load(Relaxed);
+                    (d > 0).then_some(d)
+                })
+            } else {
+                None
+            },
             source_label: self.settings.source_label.lock().unwrap().clone(),
         }
     }
@@ -771,7 +778,7 @@ fn run_session(id: u64, station: Station, control: Arc<Control>, events: Sender<
     // Releases the socket now, so the network thread ends even if it is blocked in a read.
     control.cancel.cancel();
     if !control.stopped() {
-        if result.is_ok() && (is_video_id(&station.url) || station.url.starts_with("pod:")) {
+        if result.is_ok() && (is_video_id(&station.url) || station.url.starts_with("pod:") || station.url.starts_with("file:")) {
             let _ = events.send(Command::TrackEnded(id));
         } else {
             let detail = result.err().unwrap_or_else(|| "stream ended".into());
@@ -808,6 +815,9 @@ unsafe fn play_station(id: u64, station: &Station, control: &Control, events: &S
     }
     if station.url.starts_with("pod:") {
         return play_podcast(id, station, control, events);
+    }
+    if let Some(path) = station.url.strip_prefix("file:") {
+        return play_vod_file(id, station, control, events, std::path::Path::new(path));
     }
     // Read per play, like the original reads state.json on each action.
     let allow_fake_ip = StateStore::new().and_then(|s| s.allow_fake_ip()).unwrap_or(false);
@@ -1149,6 +1159,14 @@ unsafe fn play_reader(
     events: &Sender<Command>,
     reader: IMFSourceReader,
 ) -> Result<(), String> {
+    // Probed duration feeds the seekbar when the queue slot does not know one (local files).
+    let mut probe = windows::core::PROPVARIANT::default();
+    if reader.GetPresentationAttribute(0, &MF_PD_DURATION, &mut probe).is_ok() {
+        let hns = unsafe { probe.Anonymous.Anonymous.llVal };
+        if hns > 0 {
+            control.settings.duration_hint.store((hns / 10_000_000) as u64, Relaxed);
+        }
+    }
     let native = reader.GetNativeMediaType(0, 0).map_err(hr)?;
     let rate = native.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).map_err(hr)?;
     let channels = native.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).map_err(hr)?;

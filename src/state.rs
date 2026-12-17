@@ -80,6 +80,8 @@ pub struct State {
     pub podcasts: Vec<crate::podcasts::FeedSub>,
     /// Last played position per episode URL, for resume (max 100).
     pub podcast_progress: Vec<crate::podcasts::PodcastProgress>,
+    /// Local music folder for the file scan (empty = unset).
+    pub music_dir: String,
 }
 
 pub struct StateStore {
@@ -299,6 +301,17 @@ impl StateStore {
         })
     }
 
+    pub fn set_music_dir(&self, dir: &str) -> Result<State, StateError> {
+        let dir = dir.trim();
+        if dir.len() > 1_000 || dir.bytes().any(|b| b < b' ' || b == 0x7f) {
+            return Err(StateError::InvalidInput("invalid music dir"));
+        }
+        self.update(|data| {
+            data.insert("musicDir".into(), json!(dir));
+            Ok(())
+        })
+    }
+
     pub fn set_eq(&self, preset: &str) -> Result<State, StateError> {
         if crate::player::eq::EqPreset::from_name(preset).is_none() {
             return Err(StateError::InvalidInput("invalid EQ preset"));
@@ -449,6 +462,13 @@ impl StateStore {
             history: decode_history(&self.path, data.get("history"))?,
             podcasts,
             podcast_progress,
+            music_dir: {
+                let dir = text("musicDir")?;
+                if dir.len() > 1_000 || dir.bytes().any(|b| b < b' ' || b == 0x7f) {
+                    return Err(self.invalid());
+                }
+                dir
+            },
             eq_preset: {
                 let name = text("eq")?;
                 if name.is_empty() {
