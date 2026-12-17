@@ -75,7 +75,7 @@ fn format_rate(rate_hz: u32) -> String {
 pub fn normalize_base(raw: &str) -> Option<String> {
     let raw = raw.trim();
     let (scheme, rest) = raw.split_once("://")?;
-    if scheme.to_ascii_lowercase() != "https" {
+    if !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
     let (hostport, path) = match rest.find('/') {
