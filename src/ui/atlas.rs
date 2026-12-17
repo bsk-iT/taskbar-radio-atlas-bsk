@@ -951,7 +951,10 @@ mod tests {
     #[test]
     fn podcasts_surface_opens_feed_and_plays_episode() {
         let mut atlas = Atlas::new();
-        atlas.show_podcasts(vec![crate::podcasts::FeedSub { url: "https://ex.example/feed.xml".into(), title: "Cast".into() }]);
+        atlas.show_podcasts(vec![crate::podcasts::FeedSub {
+            url: "https://ex.example/feed.xml".into(),
+            title: "Cast".into(),
+        }]);
         assert_eq!(atlas.mode(), Mode::Podcasts);
         assert_eq!(atlas.display()[0].name, "Cast");
         match atlas.activate_selected() {

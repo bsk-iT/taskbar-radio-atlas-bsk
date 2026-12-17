@@ -1177,12 +1177,7 @@ impl App {
     }
 
     fn open_podcasts(&mut self) {
-        let subs = self
-            .store
-            .as_ref()
-            .and_then(|s| s.load().ok())
-            .map(|state| state.podcasts)
-            .unwrap_or_default();
+        let subs = self.store.as_ref().and_then(|s| s.load().ok()).map(|state| state.podcasts).unwrap_or_default();
         let effects = self.atlas.show_podcasts(subs);
         self.run_effects(effects);
     }
