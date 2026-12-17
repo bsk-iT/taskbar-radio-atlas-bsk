@@ -193,7 +193,7 @@ impl StateStore {
         let name: String = name.trim().chars().take(120).collect();
         self.update(|data| {
             let list = data.entry("addons").or_insert_with(|| json!([]));
-            let items = list.as_array_mut().ok_or_else(|| StateError::InvalidInput("invalid addons"))?;
+            let items = list.as_array_mut().ok_or(StateError::InvalidInput("invalid addons"))?;
             if let Some(existing) =
                 items.iter_mut().find(|i| i.get("url").and_then(Value::as_str) == Some(url.as_str()))
             {
