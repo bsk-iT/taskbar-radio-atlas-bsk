@@ -67,11 +67,19 @@ const TIMER_FOREGROUND: usize = 7;
 const LOGO_PIXELS: u32 = (layout::LOGO * 2.0) as u32;
 
 /// Results from worker threads.
+static YT_CLIENT: std::sync::LazyLock<taskbar_radio_atlas_bsk::yt::Client> =
+    std::sync::LazyLock::new(taskbar_radio_atlas_bsk::yt::Client::new);
+
+fn yt_client() -> &'static taskbar_radio_atlas_bsk::yt::Client {
+    &YT_CLIENT
+}
+
 enum Done {
     Fetch(Request, std::result::Result<Vec<Station>, String>),
     Expand(std::result::Result<Vec<Station>, String>),
     Logo(String, std::result::Result<Logo, String>),
     Outputs(std::result::Result<Vec<Output>, String>),
+    TrackSearch(Request, std::result::Result<Vec<taskbar_radio_atlas_bsk::yt::Track>, String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +100,7 @@ enum Hit {
     Stop,
     Mute,
     Slider,
+    Seek,
     Output,
     OutputRow(usize),
     Menu,
@@ -765,7 +774,7 @@ impl App {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        let tabs: Vec<f32> = ["Mundo", "Top", "Gêneros", "Idiomas", "Favoritos", "Recentes"]
+        let tabs: Vec<f32> = ["Mundo", "Top", "Gêneros", "Idiomas", "Músicas", "Favoritos", "Recentes"]
             .iter()
             .map(|t| self.fonts.measure(t, &self.fonts.caption))
             .collect();
@@ -845,6 +854,20 @@ impl App {
         for effect in effects {
             match effect {
                 Effect::Fetch(request) => {
+                    if let Request::TrackSearch(_) = &request {
+                        let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
+                        std::thread::spawn(move || {
+                            let result = match &request {
+                                Request::TrackSearch(text) => yt_client().search(text),
+                                _ => unreachable!(),
+                            };
+                            let _ = tx.send(Done::TrackSearch(request, result));
+                            unsafe {
+                                let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
+                            }
+                        });
+                        continue;
+                    }
                     let (client, tx, hwnd) = (self.client.clone(), self.tx.clone(), self.hwnd.0 as isize);
                     std::thread::spawn(move || {
                         let result = match &request {
@@ -876,6 +899,10 @@ impl App {
                         self.focus_station(station);
                     }
                     self.player.play(stations, index);
+                }
+                Effect::PlayTracks(tracks, index) => {
+                    self.player_error.clear();
+                    self.player.play_tracks(tracks, index);
                 }
                 Effect::SearchText(text) => self.deferred.push(Deferred::EditText(text)),
             }
@@ -961,6 +988,13 @@ impl App {
                     if world {
                         self.schedule_expansion(1200);
                     }
+                    self.run_effects(effects);
+                }
+                Done::TrackSearch(request, result) => {
+                    if let Err(e) = &result {
+                        crate::diag::event("catalog", e);
+                    }
+                    let effects = self.atlas.apply_track_search(request, result);
                     self.run_effects(effects);
                 }
                 // A page that lands after close is dropped, like the original's closed check.
@@ -1423,6 +1457,12 @@ impl App {
         self.layout.output_menu(self.menu_rows() + empty as usize)
     }
 
+    /// Thin seek strip along the player panel's bottom edge (VOD only; accent fill by progress).
+    fn seek_rect(&self) -> Rect {
+        let p = self.layout.player;
+        Rect::new(p.x, p.y + p.h - 3.0, p.w, 3.0)
+    }
+
     fn hit(&self, x: f32, y: f32) -> Hit {
         let l = &self.layout;
         if self.menu_open {
@@ -1461,6 +1501,9 @@ impl App {
                 return if x >= star.x { Hit::RowFavorite(row) } else { Hit::Row(row) };
             }
             return Hit::None;
+        }
+        if self.status.duration_secs.is_some_and(|d| d > 0) && self.seek_rect().contains(x, y) {
+            return Hit::Seek;
         }
         let text_x = self.player_text_x();
         let track_w = self.fonts.measure(&self.track().0, &self.fonts.small).min(l.track.right() - text_x);
@@ -1537,7 +1580,8 @@ impl App {
                     1 => self.atlas.show_trending(),
                     2 => self.atlas.show_tags(),
                     3 => self.atlas.show_languages(),
-                    4 => self.atlas.show_saved(Mode::Favorites),
+                    4 => self.atlas.show_track_search(),
+                    5 => self.atlas.show_saved(Mode::Favorites),
                     _ => self.atlas.show_saved(Mode::Recent),
                 };
                 self.scroll = 0.0;
@@ -1692,6 +1736,16 @@ impl App {
             }
             VK_RETURN => self.play_selected(),
             VK_SPACE => self.play_pause(),
+            VK_LEFT | VK_RIGHT => {
+                if let Some(dur) = self.status.duration_secs {
+                    let target = if vk == VK_LEFT {
+                        self.status.position_secs.saturating_sub(10)
+                    } else {
+                        (self.status.position_secs + 10).min(dur)
+                    };
+                    self.player.seek_to(target);
+                }
+            }
             _ => return false,
         }
         self.invalidate();
@@ -1770,6 +1824,17 @@ impl App {
             return;
         }
         let text = self.edit_text();
+        if self.atlas.mode() == Mode::TrackSearch {
+            // No local preview for track search: debounced remote fetch only.
+            unsafe {
+                if text.trim().is_empty() {
+                    let _ = KillTimer(self.hwnd, TIMER_SEARCH);
+                } else {
+                    SetTimer(self.hwnd, TIMER_SEARCH, 300, None);
+                }
+            }
+            return;
+        }
         let (ok, effects) = self.atlas.preview_search(&text);
         self.scroll = 0.0;
         self.run_effects(effects);
@@ -1894,6 +1959,12 @@ impl App {
                 let events = self.globe.pointer_down(gx, gy);
                 self.globe_events(events);
                 self.drag = Drag::Globe;
+            }
+            Hit::Seek => {
+                let r = self.seek_rect();
+                if let Some(d) = self.status.duration_secs {
+                    self.player.seek_to((((x - r.x) / r.w).clamp(0.0, 1.0)) * d as f32) as u64);
+                }
             }
             Hit::Slider => {
                 self.drag = Drag::Slider;
@@ -2112,11 +2183,12 @@ impl App {
             Mode::Trending => 1,
             Mode::Tags => 2,
             Mode::Languages => 3,
-            Mode::Favorites => 4,
-            Mode::Recent => 5,
+            Mode::TrackSearch => 4,
+            Mode::Favorites => 5,
+            Mode::Recent => 6,
             _ => 0,
         };
-        for (i, label) in ["Mundo", "Top", "Gêneros", "Idiomas", "Favoritos", "Recentes"].iter().enumerate() {
+        for (i, label) in ["Mundo", "Top", "Gêneros", "Idiomas", "Músicas", "Favoritos", "Recentes"].iter().enumerate() {
             let r = l.tabs[i];
             if self.hot(Hit::Tab(i)) {
                 c.round(r.inset(2.0, layout::EDGE), 4.0, t.hover_fill(), 1.0);
@@ -2293,6 +2365,15 @@ impl App {
             let label = Rect::new(cx - 22.0, sl.y - 20.0, 44.0, 18.0);
             c.round(label, 4.0, mix(t.background, t.foreground, 0.12), 1.0);
             c.text(label, &format!("{}%", self.volume), &c.fonts.caption, t.foreground, 1.0, Align::Centre);
+        }
+        if let Some(dur) = s.duration_secs.filter(|d| *d > 0) {
+            let r = self.seek_rect();
+            c.fill(r, t.foreground, 0.15);
+            c.fill(
+                Rect::new(r.x, r.y, r.w * (s.position_secs as f32 / dur as f32).clamp(0.0, 1.0), r.h),
+                t.accent,
+                1.0,
+            );
         }
         Ok(())
     }

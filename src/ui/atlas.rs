@@ -21,6 +21,8 @@ pub enum Mode {
     Tags,
     /// Language names to browse.
     Languages,
+    /// YouTube Music track search results (F9 UI); rows mirror `tracks` as pseudo-stations.
+    TrackSearch,
 }
 
 /// A browse row: `tag:<name>` / `lang:<name>` uuid, display name carries the station count.
@@ -45,6 +47,7 @@ pub enum Request {
     Languages,
     ByTag(String),
     ByLanguage(String),
+    TrackSearch(String),
 }
 
 impl Request {
@@ -63,6 +66,8 @@ pub enum Effect {
     Fetch(Request),
     /// Play `stations[index]` with that list as the queue.
     Play(Vec<Station>, usize),
+    /// Play `tracks[index]` with those tracks as the VOD queue.
+    PlayTracks(Vec<crate::yt::Track>, usize),
     /// Replace the search field's text.
     SearchText(String),
 }
@@ -90,6 +95,8 @@ pub struct Atlas {
     /// The playing station, from the player status (empty uuid when nothing plays).
     playing: Option<Station>,
     expansion_misses: u32,
+    /// Tracks behind the TrackSearch rows (same order); durations live here, not in Station.
+    tracks: Vec<crate::yt::Track>,
 }
 
 impl Atlas {
@@ -148,6 +155,13 @@ impl Atlas {
             return self.error().to_owned();
         }
         match self.mode() {
+            Mode::TrackSearch => {
+                if self.search.trim().is_empty() {
+                    "Digite o nome da faixa e aperte Enter.".into()
+                } else {
+                    "Nenhuma faixa encontrada.".into()
+                }
+            }
             Mode::Trending => "Nenhuma estação em alta agora.".into(),
             Mode::Tags => "Sem gêneros no diretório.".into(),
             Mode::Languages => "Sem idiomas no diretório.".into(),
@@ -254,6 +268,11 @@ impl Atlas {
 
     /// User activation of the selected row: browse rows fetch their stations, the rest plays.
     pub fn activate_selected(&mut self) -> Option<Effect> {
+        if self.mode() == Mode::TrackSearch {
+            let index = self.selected?;
+            self.tracks.get(index)?;
+            return Some(Effect::PlayTracks(self.tracks.clone(), index));
+        }
         if matches!(self.mode(), Mode::Tags | Mode::Languages) {
             let uuid = self.selected_station()?.uuid.clone();
             let (tag, name) = uuid.split_once(':')?;
@@ -314,11 +333,66 @@ impl Atlas {
 
     /// Remote search (after the 300 ms debounce, or Enter).
     pub fn search(&mut self, text: &str) -> Vec<Effect> {
+        if self.mode() == Mode::TrackSearch {
+            return self.search_tracks(text);
+        }
         let (ok, mut effects) = self.preview_search(text);
         if ok {
             effects.extend(self.start_fetch(Request::Search(text.trim().to_owned())));
         }
         effects
+    }
+
+    /// YouTube Music track search for the current box text (runs on submit/debounce, no local preview).
+    pub fn search_tracks(&mut self, text: &str) -> Vec<Effect> {
+        let query = text.trim().to_owned();
+        if query.is_empty() {
+            return self.show_world(true);
+        }
+        self.search = text.to_owned();
+        self.fetch_error.clear();
+        if self.mode() != Mode::TrackSearch {
+            self.set_list(Mode::TrackSearch, Vec::new(), false);
+        }
+        self.start_fetch(Request::TrackSearch(query))
+    }
+
+    /// Open the Músicas tab: reuse the box text when there is one, otherwise an empty teach state.
+    pub fn show_track_search(&mut self) -> Vec<Effect> {
+        self.queued = None;
+        self.restore_playing_country();
+        self.fetch_error.clear();
+        if self.search.trim().is_empty() {
+            self.set_list(Mode::TrackSearch, Vec::new(), false);
+            Vec::new()
+        } else {
+            let text = self.search.clone();
+            self.search_tracks(&text)
+        }
+    }
+
+    /// Track-search completion (separate from fetch_done: the payload is tracks, not stations).
+    pub fn apply_track_search(
+        &mut self,
+        request: Request,
+        result: Result<Vec<crate::yt::Track>, String>,
+    ) -> Vec<Effect> {
+        self.fetching = None;
+        if !self.still_wanted(&request) {
+            return Vec::new();
+        }
+        match result {
+            Ok(tracks) => {
+                self.tracks = tracks.clone();
+                let rows = tracks.iter().map(crate::yt::Track::to_station).collect();
+                self.set_list(Mode::TrackSearch, rows, true);
+            }
+            Err(e) => {
+                self.fetch_error = e;
+                self.set_list(Mode::TrackSearch, Vec::new(), false);
+            }
+        }
+        Vec::new()
     }
 
     pub fn browse_country(&mut self, code: &str, name: &str) -> Vec<Effect> {
@@ -425,6 +499,7 @@ impl Atlas {
             Request::Languages => self.mode() == Mode::Languages,
             Request::Random(_) => self.mode() == Mode::Random && self.random_pending,
             Request::Search(text) => self.mode() == Mode::Search && self.search.trim() == text,
+            Request::TrackSearch(text) => self.mode() == Mode::TrackSearch && self.search.trim() == text,
             Request::Country(code) => self.mode() == Mode::Country && &self.browsed_country == code,
         }
     }
@@ -471,6 +546,7 @@ impl Atlas {
                 }
             }
             Request::Search(_) | Request::ByTag(_) | Request::ByLanguage(_) => self.set_list(Mode::Search, rows, true),
+            Request::TrackSearch(_) => self.set_list(Mode::TrackSearch, rows, true),
             Request::Top => self.set_list(Mode::Trending, rows, true),
             Request::Tags => self.set_list(Mode::Tags, rows, true),
             Request::Languages => self.set_list(Mode::Languages, rows, true),
@@ -694,6 +770,38 @@ mod tests {
         atlas.move_selection(1);
         atlas.fetch_done(Request::World, Ok(vec![station("z", "US")]));
         assert_eq!(atlas.selected_station().map(|s| s.uuid.as_str()), Some("b"));
+    }
+
+    #[test]
+    fn track_search_flow_plays_tracks_with_durations() {
+        let mut atlas = Atlas::new();
+        atlas.show_track_search();
+        assert_eq!(atlas.mode(), Mode::TrackSearch);
+        assert!(atlas.display().is_empty());
+        let effects = atlas.search("a-ha");
+        assert_eq!(effects, vec![Effect::Fetch(Request::TrackSearch("a-ha".into()))]);
+        let track = |id: &str, title: &str, secs: u64| crate::yt::Track {
+            video_id: id.to_owned(),
+            title: title.to_owned(),
+            artist: "Artist".into(),
+            duration_secs: Some(secs),
+            thumb: String::new(),
+        };
+        let tracks = vec![track("AAAAAAAAAAA", "One", 61), track("BBBBBBBBBBB", "Two", 62)];
+        atlas.apply_track_search(Request::TrackSearch("a-ha".into()), Ok(tracks));
+        assert_eq!(atlas.display().len(), 2);
+        assert_eq!(atlas.display()[1].url, "BBBBBBBBBBB");
+        atlas.set_selection(Some(1), false);
+        match atlas.activate_selected() {
+            Some(Effect::PlayTracks(queue, index)) => {
+                assert_eq!(index, 1);
+                assert_eq!(queue[1].duration_secs, Some(62));
+            }
+            other => panic!("{other:?}"),
+        }
+        // A late answer for a superseded query is ignored.
+        atlas.apply_track_search(Request::TrackSearch("other".into()), Ok(vec![]));
+        assert_eq!(atlas.display().len(), 2);
     }
 
     #[test]
