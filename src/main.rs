@@ -11,7 +11,9 @@ mod window;
 use std::io::Write;
 use std::process::ExitCode;
 
-use taskbar_radio_atlas_bsk::{addons, api::Client, model, paths, player::eq::EqPreset, scrobble, state::StateStore};
+use taskbar_radio_atlas_bsk::{
+    addons, api::Client, model, paths, player::eq::EqPreset, podcasts, scrobble, state::StateStore,
+};
 
 const USAGE: &str = "usage:
   taskbar-radio-atlas-bsk              open the panel (starting in the taskbar if needed)
@@ -31,6 +33,7 @@ const USAGE: &str = "usage:
   taskbar-radio-atlas-bsk --listenbrainz <token|--off>
   taskbar-radio-atlas-bsk --addons [add <url>|remove <url>]
   taskbar-radio-atlas-bsk --eq [flat|bass|vocal]
+  taskbar-radio-atlas-bsk --podcasts [add <url>|remove <url>]
   taskbar-radio-atlas-bsk --state
   taskbar-radio-atlas-bsk --bench";
 
@@ -55,7 +58,7 @@ fn run(args: &[&str]) -> Result<(), String> {
     if args == ["--state"] {
         let state = StateStore::new().and_then(|store| store.load()).map_err(|e| e.to_string())?;
         println!(
-            "favorites: {}\nrecent: {}\nvolume: {}\noutput: {}\nallowFakeIp: {}\nreconnect: {}\nrecording: {}\nlistenbrainz: {}\nupdateChecked: {}\neq: {}\naddons: {}",
+            "favorites: {}\nrecent: {}\nvolume: {}\noutput: {}\nallowFakeIp: {}\nreconnect: {}\nrecording: {}\nlistenbrainz: {}\nupdateChecked: {}\neq: {}\naddons: {}\npodcasts: {}",
             state.favorites.len(),
             state.recent.len(),
             state.volume,
@@ -66,7 +69,8 @@ fn run(args: &[&str]) -> Result<(), String> {
             if state.listenbrainz_token.is_empty() { "off" } else { "on" },
             if state.update_checked.is_empty() { "(never)" } else { &state.update_checked },
             state.eq_preset,
-            state.addons.len()
+            state.addons.len(),
+            state.podcasts.len()
         );
         return Ok(());
     }
@@ -126,6 +130,26 @@ fn run(args: &[&str]) -> Result<(), String> {
                 EqPreset::from_name(name).ok_or_else(|| "preset inválido: use flat, bass ou vocal".to_string())?;
             StateStore::new().map_err(|e| e.to_string())?.set_eq(preset.name()).map_err(|e| e.to_string())?;
             println!("eq: {}", preset.name());
+            return Ok(());
+        }
+        ["--podcasts"] => {
+            let state = StateStore::new().and_then(|s| s.load()).map_err(|e| e.to_string())?;
+            for feed in &state.podcasts {
+                println!("{}\t{}", feed.title, feed.url);
+            }
+            eprintln!("{} feeds", state.podcasts.len());
+            return Ok(());
+        }
+        ["--podcasts", "add", url] => {
+            let store = StateStore::new().map_err(|e| e.to_string())?;
+            let feed = podcasts::fetch_feed(url)?;
+            store.add_feed(url, &feed.title).map_err(|e| e.to_string())?;
+            println!("feed registrado: {} ({} episódios)", feed.title, feed.episodes.len());
+            return Ok(());
+        }
+        ["--podcasts", "remove", url] => {
+            StateStore::new().map_err(|e| e.to_string())?.remove_feed(url).map_err(|e| e.to_string())?;
+            println!("feed removido: {url}");
             return Ok(());
         }
         ["--vote", uuid] => {

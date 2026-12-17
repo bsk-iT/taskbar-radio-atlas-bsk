@@ -76,6 +76,10 @@ pub struct State {
     pub history: Vec<crate::model::PlayEntry>,
     /// EQ preset name ("flat" | "bass" | "vocal").
     pub eq_preset: String,
+    /// Subscribed podcast feeds (max 50).
+    pub podcasts: Vec<crate::podcasts::FeedSub>,
+    /// Last played position per episode URL, for resume (max 100).
+    pub podcast_progress: Vec<crate::podcasts::PodcastProgress>,
 }
 
 pub struct StateStore {
@@ -249,6 +253,52 @@ impl StateStore {
         })
     }
 
+    pub fn add_feed(&self, url: &str, title: &str) -> Result<State, StateError> {
+        if !crate::podcasts::valid_feed_url(url) {
+            return Err(StateError::InvalidInput("invalid feed url"));
+        }
+        let title: String = title.trim().chars().take(200).collect();
+        self.update(|data| {
+            let list = data.entry("podcasts").or_insert_with(|| json!([]));
+            let items = list.as_array_mut().ok_or(StateError::InvalidInput("invalid podcasts"))?;
+            if items.iter().any(|i| i.get("url").and_then(Value::as_str) == Some(url)) {
+                return Ok(());
+            }
+            if items.len() >= 50 {
+                return Err(StateError::InvalidInput("feed limit reached"));
+            }
+            items.push(json!({ "url": url, "title": if title.is_empty() { "Podcast" } else { title.as_str() } }));
+            Ok(())
+        })
+    }
+
+    pub fn remove_feed(&self, url: &str) -> Result<State, StateError> {
+        self.update(|data| {
+            if let Some(items) = data.get_mut("podcasts").and_then(Value::as_array_mut) {
+                items.retain(|i| i.get("url").and_then(Value::as_str) != Some(url));
+            }
+            Ok(())
+        })
+    }
+
+    /// Upsert one episode's resume position (most-recent 100 kept).
+    pub fn save_podcast_progress(&self, url: &str, position_secs: u64, at: u64) -> Result<State, StateError> {
+        if url.is_empty() || url.len() > 1_000 {
+            return Err(StateError::InvalidInput("invalid episode url"));
+        }
+        self.update(|data| {
+            let list = data.entry("podcastProgress").or_insert_with(|| json!([]));
+            let items = list.as_array_mut().ok_or(StateError::InvalidInput("invalid progress"))?;
+            items.retain(|i| i.get("url").and_then(Value::as_str) != Some(url));
+            items.push(json!({ "url": url, "position_secs": position_secs, "updated_at": at }));
+            let excess = items.len().saturating_sub(100);
+            if excess > 0 {
+                items.drain(..excess);
+            }
+            Ok(())
+        })
+    }
+
     pub fn set_eq(&self, preset: &str) -> Result<State, StateError> {
         if crate::player::eq::EqPreset::from_name(preset).is_none() {
             return Err(StateError::InvalidInput("invalid EQ preset"));
@@ -383,6 +433,8 @@ impl StateStore {
             }
             Some(_) => return Err(self.invalid()),
         };
+        let podcasts = decode_feeds(&self.path, data.get("podcasts"))?;
+        let podcast_progress = decode_progress(&self.path, data.get("podcastProgress"))?;
         Ok(State {
             favorites: list("favorites", 500)?,
             recent: list("recent", 30)?,
@@ -395,6 +447,8 @@ impl StateStore {
             update_checked,
             addons,
             history: decode_history(&self.path, data.get("history"))?,
+            podcasts,
+            podcast_progress,
             eq_preset: {
                 let name = text("eq")?;
                 if name.is_empty() {
@@ -461,6 +515,58 @@ fn valid_day(day: &str) -> bool {
         && b[4] == b'-'
         && b[7] == b'-'
         && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+fn decode_feeds(path: &std::path::Path, value: Option<&Value>) -> Result<Vec<crate::podcasts::FeedSub>, StateError> {
+    let Some(Value::Array(rows)) = value else {
+        return match value {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            _ => Err(StateError::InvalidState { path: path.to_path_buf() }),
+        };
+    };
+    let mut feeds = Vec::new();
+    for row in rows.iter().take(50) {
+        let obj = row.as_object().ok_or_else(|| StateError::InvalidState { path: path.to_path_buf() })?;
+        let url = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| StateError::InvalidState { path: path.to_path_buf() })?;
+        if !crate::podcasts::valid_feed_url(url) {
+            return Err(StateError::InvalidState { path: path.to_path_buf() });
+        }
+        let title: String = obj.get("title").and_then(Value::as_str).unwrap_or("").chars().take(200).collect();
+        let feed = crate::podcasts::FeedSub {
+            url: url.to_owned(),
+            title: if title.is_empty() { "Podcast".into() } else { title },
+        };
+        if !feeds.iter().any(|f: &crate::podcasts::FeedSub| f.url == feed.url) {
+            feeds.push(feed);
+        }
+    }
+    Ok(feeds)
+}
+
+fn decode_progress(
+    path: &std::path::Path,
+    value: Option<&Value>,
+) -> Result<Vec<crate::podcasts::PodcastProgress>, StateError> {
+    let Some(Value::Array(rows)) = value else {
+        return match value {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            _ => Err(StateError::InvalidState { path: path.to_path_buf() }),
+        };
+    };
+    let mut entries = Vec::new();
+    for row in rows.iter().take(100) {
+        let url = row.get("url").and_then(Value::as_str).unwrap_or("");
+        let position_secs = row.get("position_secs").and_then(Value::as_u64).unwrap_or(0);
+        let updated_at = row.get("updated_at").and_then(Value::as_u64).unwrap_or(0);
+        if url.is_empty() || url.len() > 1_000 {
+            return Err(StateError::InvalidState { path: path.to_path_buf() });
+        }
+        entries.push(crate::podcasts::PodcastProgress { url: url.to_owned(), position_secs, updated_at });
+    }
+    Ok(entries)
 }
 
 /// History entries are validated strictly (a malformed entry invalidates the file, like favorites).

@@ -29,6 +29,10 @@ pub enum Mode {
     Mixes,
     /// Stations of one opened mix.
     MixList,
+    /// Subscribed podcast feeds (F12); rows are `podfeed:<index>` pseudo-stations.
+    Podcasts,
+    /// Episodes of one opened feed; rows are `pod:` episode slots.
+    PodcastEpisodes,
 }
 
 /// A browse row: `tag:<name>` / `lang:<name>` uuid, display name carries the station count.
@@ -74,6 +78,10 @@ pub enum Effect {
     Play(Vec<Station>, usize),
     /// Play `tracks[index]` with those tracks as the VOD queue.
     PlayTracks(Vec<crate::yt::Track>, usize),
+    /// Fetch one podcast feed by URL.
+    FetchPodcast(String),
+    /// Play `episodes[index]` with those episodes as the podcast queue.
+    PlayPodcasts(Vec<crate::podcasts::Episode>, usize),
     /// Replace the search field's text.
     SearchText(String),
 }
@@ -108,6 +116,8 @@ pub struct Atlas {
     lyrics_key: Option<String>,
     /// History mixes (F12), recomputed by the window whenever a play lands.
     mixes: Vec<crate::model::Mix>,
+    subs: Vec<crate::podcasts::FeedSub>,
+    episodes: Vec<crate::podcasts::Episode>,
 }
 
 impl Atlas {
@@ -166,6 +176,14 @@ impl Atlas {
             return self.error().to_owned();
         }
         match self.mode() {
+            Mode::Podcasts => {
+                if self.subs.is_empty() {
+                    "Nenhum feed — adicione com --podcasts add <url>.".into()
+                } else {
+                    "Nenhum podcast.".into()
+                }
+            }
+            Mode::PodcastEpisodes => "Sem episódios neste feed.".into(),
             Mode::Mixes => {
                 if self.mixes.is_empty() {
                     "Ouça algumas estações — os mixes nascem do histórico.".into()
@@ -249,7 +267,7 @@ impl Atlas {
     /// to 500 stations around it, saved lists play whole.
     pub fn play_selected(&self) -> Option<Effect> {
         // Browse rows have nothing to play; `activate_selected` turns them into a fetch.
-        if matches!(self.mode(), Mode::Tags | Mode::Languages | Mode::Lyrics | Mode::Mixes) {
+        if matches!(self.mode(), Mode::Tags | Mode::Languages | Mode::Lyrics | Mode::Mixes | Mode::Podcasts) {
             return None;
         }
         let station = self.selected_station()?;
@@ -298,6 +316,16 @@ impl Atlas {
     pub fn activate_selected(&mut self) -> Option<Effect> {
         if self.mode() == Mode::Lyrics {
             return None;
+        }
+        if self.mode() == Mode::Podcasts {
+            let index = self.selected?;
+            let url = self.subs.get(index)?.url.clone();
+            return Some(Effect::FetchPodcast(url));
+        }
+        if self.mode() == Mode::PodcastEpisodes {
+            let index = self.selected?;
+            self.episodes.get(index)?;
+            return Some(Effect::PlayPodcasts(self.episodes.clone(), index));
         }
         if self.mode() == Mode::Mixes {
             let index = self.selected?;
@@ -503,6 +531,43 @@ impl Atlas {
         if self.mode() == Mode::Mixes {
             let rows = self.mix_rows();
             self.set_list(Mode::Mixes, rows, false);
+        }
+    }
+
+    /// Open the subscriptions surface (feed contents arrive via `apply_podcast_feed`).
+    pub fn show_podcasts(&mut self, subs: Vec<crate::podcasts::FeedSub>) -> Vec<Effect> {
+        self.subs = subs;
+        self.queued = None;
+        self.restore_playing_country();
+        self.fetch_error.clear();
+        let rows = self
+            .subs
+            .iter()
+            .enumerate()
+            .map(|(i, feed)| Station {
+                uuid: format!("podfeed:{i}"),
+                name: feed.title.clone(),
+                url: feed.url.clone(),
+                ..Default::default()
+            })
+            .collect();
+        self.set_list(Mode::Podcasts, rows, false);
+        Vec::new()
+    }
+
+    /// Feed fetch completion: store episodes and open the list when still on Podcasts.
+    pub fn apply_podcast_feed(&mut self, episodes: Vec<crate::podcasts::Episode>) {
+        self.episodes = episodes;
+        if self.mode() == Mode::Podcasts {
+            let rows = self.episodes.iter().map(crate::podcasts::Episode::to_station).collect();
+            self.set_list(Mode::PodcastEpisodes, rows, false);
+        }
+    }
+
+    pub fn apply_podcast_error(&mut self, message: String) {
+        self.fetch_error = message;
+        if self.mode() == Mode::Podcasts {
+            self.set_list(Mode::PodcastEpisodes, Vec::new(), false);
         }
     }
 
@@ -884,6 +949,38 @@ mod tests {
     }
 
     #[test]
+    fn podcasts_surface_opens_feed_and_plays_episode() {
+        let mut atlas = Atlas::new();
+        atlas.show_podcasts(vec![crate::podcasts::FeedSub {
+            url: "https://ex.example/feed.xml".into(),
+            title: "Cast".into(),
+        }]);
+        assert_eq!(atlas.mode(), Mode::Podcasts);
+        assert_eq!(atlas.display()[0].name, "Cast");
+        match atlas.activate_selected() {
+            Some(Effect::FetchPodcast(url)) => assert_eq!(url, "https://ex.example/feed.xml"),
+            other => panic!("{other:?}"),
+        }
+        let episode = crate::podcasts::Episode {
+            title: "Ep 1".into(),
+            url: "https://cdn.example/ep1.mp3".into(),
+            duration_secs: Some(754),
+            published: String::new(),
+            feed_title: "Cast".into(),
+        };
+        atlas.apply_podcast_feed(vec![episode]);
+        assert_eq!(atlas.mode(), Mode::PodcastEpisodes);
+        assert_eq!(atlas.display()[0].url, "pod:https://cdn.example/ep1.mp3");
+        match atlas.activate_selected() {
+            Some(Effect::PlayPodcasts(episodes, index)) => {
+                assert_eq!(index, 0);
+                assert_eq!(episodes[0].duration_secs, Some(754));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn mixes_surface_opens_and_plays() {
         let mut atlas = Atlas::new();
         atlas.apply_mixes(vec![crate::model::Mix {
@@ -992,6 +1089,8 @@ mod tests {
             addons: Vec::new(),
             history: Vec::new(),
             eq_preset: "flat".into(),
+            podcasts: Vec::new(),
+            podcast_progress: Vec::new(),
         });
         atlas.show_saved(Mode::Favorites);
         atlas.set_selection(Some(2), false);

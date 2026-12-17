@@ -10,6 +10,7 @@ pub mod net;
 pub mod netguard;
 pub mod paths;
 pub mod player;
+pub mod podcasts;
 pub mod scrobble;
 pub mod smtc;
 pub mod state;
