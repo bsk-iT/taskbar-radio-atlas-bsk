@@ -836,7 +836,7 @@ unsafe fn play_station(id: u64, station: &Station, control: &Control, events: &S
 }
 
 /// A queue slot url holding a bare YouTube video id (11 chars) instead of an http(s) stream.
-pub(crate) fn is_video_id(url: &str) -> bool {
+pub fn is_video_id(url: &str) -> bool {
     url.len() == 11 && url.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 

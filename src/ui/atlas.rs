@@ -23,6 +23,8 @@ pub enum Mode {
     Languages,
     /// YouTube Music track search results (F9 UI); rows mirror `tracks` as pseudo-stations.
     TrackSearch,
+    /// Synced lyrics lines for the playing track (F10); rows are `lyr:<index>` pseudo-stations.
+    Lyrics,
 }
 
 /// A browse row: `tag:<name>` / `lang:<name>` uuid, display name carries the station count.
@@ -97,6 +99,9 @@ pub struct Atlas {
     expansion_misses: u32,
     /// Tracks behind the TrackSearch rows (same order); durations live here, not in Station.
     tracks: Vec<crate::yt::Track>,
+    /// Synced lyric lines of the current track (F10), empty until a hit lands.
+    lyrics_lines: Vec<crate::lyrics::LyricLine>,
+    lyrics_key: Option<String>,
 }
 
 impl Atlas {
@@ -155,6 +160,15 @@ impl Atlas {
             return self.error().to_owned();
         }
         match self.mode() {
+            Mode::Lyrics => {
+                if self.lyrics_key.is_none() {
+                    "Toque uma estação ou faixa — a letra aparece aqui.".into()
+                } else if self.lyrics_lines.is_empty() {
+                    "Letra não encontrada para esta faixa.".into()
+                } else {
+                    "Sem letra em exibição.".into()
+                }
+            }
             Mode::TrackSearch => {
                 if self.search.trim().is_empty() {
                     "Digite o nome da faixa e aperte Enter.".into()
@@ -221,7 +235,7 @@ impl Atlas {
     /// to 500 stations around it, saved lists play whole.
     pub fn play_selected(&self) -> Option<Effect> {
         // Browse rows have nothing to play; `activate_selected` turns them into a fetch.
-        if matches!(self.mode(), Mode::Tags | Mode::Languages) {
+        if matches!(self.mode(), Mode::Tags | Mode::Languages | Mode::Lyrics) {
             return None;
         }
         let station = self.selected_station()?;
@@ -268,6 +282,9 @@ impl Atlas {
 
     /// User activation of the selected row: browse rows fetch their stations, the rest plays.
     pub fn activate_selected(&mut self) -> Option<Effect> {
+        if self.mode() == Mode::Lyrics {
+            return None;
+        }
         if self.mode() == Mode::TrackSearch {
             let index = self.selected?;
             self.tracks.get(index)?;
@@ -393,6 +410,47 @@ impl Atlas {
             }
         }
         Vec::new()
+    }
+
+    /// Open the lyrics surface for whatever is playing (lines arrive via `apply_lyrics`).
+    pub fn show_lyrics(&mut self) -> Vec<Effect> {
+        self.queued = None;
+        self.restore_playing_country();
+        self.fetch_error.clear();
+        let rows = self.lyric_rows();
+        self.set_list(Mode::Lyrics, rows, false);
+        Vec::new()
+    }
+
+    fn lyric_rows(&self) -> Vec<Station> {
+        self.lyrics_lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| Station { uuid: format!("lyr:{i}"), name: line.text.clone(), ..Default::default() })
+            .collect()
+    }
+
+    /// Lyrics fetch completion: store lines; re-render only when the surface is showing.
+    pub fn apply_lyrics(&mut self, key: String, hit: Option<crate::lyrics::LyricsHit>) {
+        self.lyrics_key = Some(key);
+        self.lyrics_lines = hit.map(|h| h.lines).unwrap_or_default();
+        if self.mode() == Mode::Lyrics {
+            let rows = self.lyric_rows();
+            self.set_list(Mode::Lyrics, rows, false);
+        }
+    }
+
+    /// Highlight the line sounding at `position_ms`; true when the selection moved.
+    pub fn follow_lyrics(&mut self, position_ms: u64) -> bool {
+        if self.mode() != Mode::Lyrics {
+            return false;
+        }
+        let Some(index) = crate::lyrics::line_at(&self.lyrics_lines, position_ms) else { return false };
+        if self.selected == Some(index) {
+            return false;
+        }
+        self.set_selection(Some(index), true);
+        true
     }
 
     pub fn browse_country(&mut self, code: &str, name: &str) -> Vec<Effect> {
@@ -770,6 +828,31 @@ mod tests {
         atlas.move_selection(1);
         atlas.fetch_done(Request::World, Ok(vec![station("z", "US")]));
         assert_eq!(atlas.selected_station().map(|s| s.uuid.as_str()), Some("b"));
+    }
+
+    #[test]
+    fn lyrics_surface_shows_and_follows_lines() {
+        let mut atlas = Atlas::new();
+        atlas.show_lyrics();
+        assert_eq!(atlas.mode(), Mode::Lyrics);
+        assert!(atlas.display().is_empty());
+        assert!(atlas.empty_text().contains("Toque uma estação"));
+        let hit = crate::lyrics::LyricsHit {
+            source: "LRCLIB".into(),
+            lines: vec![
+                crate::lyrics::LyricLine { time_ms: 0, text: "line one".into() },
+                crate::lyrics::LyricLine { time_ms: 10_000, text: "line two".into() },
+                crate::lyrics::LyricLine { time_ms: 20_000, text: "line three".into() },
+            ],
+        };
+        atlas.apply_lyrics("a|t".into(), Some(hit));
+        assert_eq!(atlas.display().len(), 3);
+        assert_eq!(atlas.display()[1].uuid, "lyr:1");
+        assert!(!atlas.follow_lyrics(5_000));
+        assert!(atlas.follow_lyrics(11_000));
+        assert_eq!(atlas.selected_station().unwrap().name, "line two");
+        assert!(!atlas.follow_lyrics(12_000));
+        assert!(atlas.activate_selected().is_none());
     }
 
     #[test]
