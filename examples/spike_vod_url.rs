@@ -76,34 +76,11 @@ fn run() -> Result<(), String> {
     }
     let choice = chosen.ok_or("nenhum cliente com mídia acessível")?;
     println!("RESULT resolved client={} itag={} mime={}", choice.client_name, choice.itag, choice.mime);
-    // Isolate transport × range-size: open/probe worked, get/1MiB got 403 on the same URL.
-    for (label, end) in [("get_8k", 8191u64), ("get_32k", 32767), ("get_64k", 65535), ("get_128k", 131071), ("get_256k", 262143), ("get_512k", 524287)] {
-        let mut headers = choice.media_headers.clone();
-        headers.push(("Range".to_owned(), format!("bytes=0-{end}")));
-        let opts = net::Options {
-            connect_timeout: std::time::Duration::from_secs(10),
-            timeout: std::time::Duration::from_secs(30),
-            max_body: 4_194_304,
-            https_only: true,
-            headers,
-            ..Default::default()
-        };
-        if label.starts_with("open") {
-            let probe = net::open(&choice.url, &opts).map(|mut s| {
-                let mut buf = [0u8; 16];
-                let n = s.reader.read(&mut buf).unwrap_or(0);
-                (s.status, n)
-            });
-            println!("RESULT matrix {label} end={end} -> {probe:?}");
-        } else {
-            let probe = net::get(&choice.url, &opts).map(|r| (r.status, r.body.len()));
-            println!("RESULT matrix {label} end={end} -> {probe:?}");
-        }
-    }
     let _com = unsafe { Com::init().map_err(hr)? };
-    // Bounded ranges in 4 MiB chunks: bare/open-ended full GETs get 403 from googlevideo.
-    const SMALL: u64 = 1024 * 1024;
-    const CHUNK: u64 = 4 * 1024 * 1024;
+    // 512 KiB ranges: bare/open-ended full GETs and 1 MiB ranges get 403 from googlevideo,
+    // 512 KiB passed the CI sweep (run 50055037691).
+    const SMALL: u64 = 512 * 1024;
+    const CHUNK: u64 = 512 * 1024;
     let path = std::env::temp_dir().join(format!("spike-vod-url-{}.bin", std::process::id()));
     {
         use std::io::Write;

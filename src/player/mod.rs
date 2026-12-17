@@ -867,8 +867,9 @@ fn download_stream_temp(choice: &crate::yt::StreamChoice, stem: &str) -> Result<
     // googlevideo answers a bare full GET (even open-ended Range) with 403; bounded Range
     // chunks are what its adaptive URLs are minted for. Download in 4 MiB ranges to a temp file.
     use std::io::Write;
-    const SMALL: u64 = 1024 * 1024;
-    const CHUNK: u64 = 4 * 1024 * 1024;
+    // googlevideo 403s ranges longer than ~512 KiB on these URLs (CI sweep, run 50055037691).
+    const SMALL: u64 = 512 * 1024;
+    const CHUNK: u64 = 512 * 1024;
     let path = std::env::temp_dir().join(format!("radio-vod-{}-{stem}.bin", std::process::id()));
     let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
     // First range stays small: an end past EOF earns a 403 from this CDN. Its Content-Range
