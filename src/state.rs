@@ -527,12 +527,18 @@ fn decode_feeds(path: &std::path::Path, value: Option<&Value>) -> Result<Vec<cra
     let mut feeds = Vec::new();
     for row in rows.iter().take(50) {
         let obj = row.as_object().ok_or_else(|| StateError::InvalidState { path: path.to_path_buf() })?;
-        let url = obj.get("url").and_then(Value::as_str).ok_or_else(|| StateError::InvalidState { path: path.to_path_buf() })?;
+        let url = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| StateError::InvalidState { path: path.to_path_buf() })?;
         if !crate::podcasts::valid_feed_url(url) {
             return Err(StateError::InvalidState { path: path.to_path_buf() });
         }
         let title: String = obj.get("title").and_then(Value::as_str).unwrap_or("").chars().take(200).collect();
-        let feed = crate::podcasts::FeedSub { url: url.to_owned(), title: if title.is_empty() { "Podcast".into() } else { title } };
+        let feed = crate::podcasts::FeedSub {
+            url: url.to_owned(),
+            title: if title.is_empty() { "Podcast".into() } else { title },
+        };
         if !feeds.iter().any(|f: &crate::podcasts::FeedSub| f.url == feed.url) {
             feeds.push(feed);
         }

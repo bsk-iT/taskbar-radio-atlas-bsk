@@ -52,15 +52,9 @@ pub struct Feed {
 
 pub fn valid_feed_url(url: &str) -> bool {
     let url = url.trim();
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"));
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
     match rest {
-        Some(rest) => {
-            !rest.is_empty()
-                && url.len() <= 1_000
-                && !url.bytes().any(|b| b <= b' ' || b == 0x7f)
-        }
+        Some(rest) => !rest.is_empty() && url.len() <= 1_000 && !url.bytes().any(|b| b <= b' ' || b == 0x7f),
         None => false,
     }
 }
@@ -166,7 +160,11 @@ fn episode_from_rss(block: &str, feed_title: &str) -> Option<Episode> {
     };
     let published = {
         let d = child_text(block, "pubDate");
-        if d.is_empty() { child_text(block, "published") } else { d }
+        if d.is_empty() {
+            child_text(block, "published")
+        } else {
+            d
+        }
     };
     Some(Episode { title, url, duration_secs, published, feed_title: feed_title.to_owned() })
 }
@@ -195,7 +193,11 @@ fn episode_from_atom(block: &str, feed_title: &str) -> Option<Episode> {
     let duration_secs = parse_duration_meta(&child_text(block, "itunes:duration"));
     let published = {
         let d = child_text(block, "published");
-        if d.is_empty() { child_text(block, "updated") } else { d }
+        if d.is_empty() {
+            child_text(block, "updated")
+        } else {
+            d
+        }
     };
     Some(Episode { title, url: url?, duration_secs, published, feed_title: feed_title.to_owned() })
 }

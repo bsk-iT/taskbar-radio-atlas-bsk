@@ -540,10 +540,16 @@ impl Atlas {
         self.queued = None;
         self.restore_playing_country();
         self.fetch_error.clear();
-        let rows = self.subs
+        let rows = self
+            .subs
             .iter()
             .enumerate()
-            .map(|(i, feed)| Station { uuid: format!("podfeed:{i}"), name: feed.title.clone(), url: feed.url.clone(), ..Default::default() })
+            .map(|(i, feed)| Station {
+                uuid: format!("podfeed:{i}"),
+                name: feed.title.clone(),
+                url: feed.url.clone(),
+                ..Default::default()
+            })
             .collect();
         self.set_list(Mode::Podcasts, rows, false);
         Vec::new()
