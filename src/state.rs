@@ -72,6 +72,8 @@ pub struct State {
     pub update_checked: String,
     /// Lossless add-on services in lookup order (max 10).
     pub addons: Vec<AddonEntry>,
+    /// Play history with timestamps for the local mixes (latest 1 000 plays).
+    pub history: Vec<crate::model::PlayEntry>,
 }
 
 pub struct StateStore {
@@ -107,6 +109,31 @@ impl StateStore {
                 favorites
                     .insert(0, serde_json::to_value(station).map_err(|_| StateError::InvalidInput("invalid station"))?);
                 favorites.truncate(500);
+            }
+            Ok(())
+        })
+    }
+
+    /// Append one play to the timestamped history (consecutive replay within 60 s is one play).
+    pub fn record_play(&self, station: &Station, at: u64) -> Result<State, StateError> {
+        if station.uuid.is_empty() || at == 0 {
+            return Err(StateError::InvalidInput("invalid play"));
+        }
+        self.update(|data| {
+            let list = data.entry("history".into()).or_insert_with(|| json!([]));
+            let items = list.as_array_mut().ok_or(StateError::InvalidInput("invalid history"))?;
+            let last_at = items
+                .last()
+                .and_then(|last| last.get("station").and_then(|s| s.get("uuid")).and_then(Value::as_str).map(|u| (u.to_owned(), last.get("at").and_then(Value::as_u64).unwrap_or(0))));
+            if let Some((uuid, last_at)) = last_at {
+                if uuid == station.uuid && at.saturating_sub(last_at) < 60 {
+                    return Ok(());
+                }
+            }
+            items.push(json!({ "station": serde_json::to_value(station).map_err(|_| StateError::InvalidInput("invalid station"))?, "at": at }));
+            let excess = items.len().saturating_sub(1_000);
+            if excess > 0 {
+                items.drain(..excess);
             }
             Ok(())
         })
@@ -355,6 +382,7 @@ impl StateStore {
             listenbrainz_token,
             update_checked,
             addons,
+            history: decode_history(data.get("history"))?,
         })
     }
 
@@ -411,6 +439,26 @@ fn valid_day(day: &str) -> bool {
         && b[4] == b'-'
         && b[7] == b'-'
         && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+/// History entries are validated strictly (a malformed entry invalidates the file, like favorites).
+fn decode_history(value: Option<&Value>) -> Result<Vec<crate::model::PlayEntry>, StateError> {
+    let Some(Value::Array(rows)) = value else {
+        return match value {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            _ => Err(StateError::InvalidState { line: 1, column: 1 }),
+        };
+    };
+    let mut entries = Vec::new();
+    for row in rows.iter().take(1_000) {
+        let station: Station =
+            serde_json::from_value(row.get("station").cloned().unwrap_or(Value::Null)).map_err(|_| StateError::InvalidState { line: 1, column: 1 })?;
+        let at = row.get("at").and_then(Value::as_u64).filter(|at| *at > 0).ok_or(StateError::InvalidState { line: 1, column: 1 })?;
+        if !station.uuid.is_empty() {
+            entries.push(crate::model::PlayEntry { station, at });
+        }
+    }
+    Ok(entries)
 }
 
 // Windows endpoint IDs look like `{0.0.0.00000000}.{9f3b8e2a-...}`; the braces and separators are the original's sink-name charset.
@@ -616,6 +664,31 @@ mod tests {
             .unwrap();
         assert!(matches!(f.store.load(), Err(StateError::InvalidState { .. })));
         fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"addons":"nope"}"#).unwrap();
+        assert!(matches!(f.store.load(), Err(StateError::InvalidState { .. })));
+    }
+
+    #[test]
+    fn history_records_dedupes_and_caps() {
+        let f = Fixture::new();
+        f.store.record_play(&station(1), 1_000).unwrap();
+        // Same station inside 60 s is the same play.
+        let state = f.store.record_play(&station(1), 1_030).unwrap();
+        assert_eq!(state.history.len(), 1);
+        let state = f.store.record_play(&station(1), 2_000).unwrap();
+        assert_eq!(state.history.len(), 2);
+        assert_eq!(state.history[1].at, 2_000);
+        assert!(matches!(f.store.record_play(&station(2), 0), Err(StateError::InvalidInput(_))));
+        // Cap: a 1 000-entry file + one new play stays at 1 000, oldest dropped.
+        let rows: Vec<String> = (0..1_000)
+            .map(|i| format!(r#"{{"station":{{"uuid":"u{i}","name":"S{i}","url":"https://x.example/s"}},"at":{}}}"#, 10_000 + i))
+            .collect();
+        fs::write(&f.store.path, format!(r#"{{"favorites":[],"recent":[],"history":[{}]}}"#, rows.join(","))).unwrap();
+        let state = f.store.record_play(&station(9), 99_999).unwrap();
+        assert_eq!(state.history.len(), 1_000);
+        assert_eq!(state.history[0].station.uuid, "u1");
+        fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"history":[{"station":{"uuid":""},"at":1}]}"#).unwrap();
+        assert!(f.store.load().unwrap().history.is_empty());
+        fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"history":[{"station":{"uuid":"u"},"at":0}]}"#).unwrap();
         assert!(matches!(f.store.load(), Err(StateError::InvalidState { .. })));
     }
 }

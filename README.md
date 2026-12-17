@@ -23,7 +23,7 @@ Rádios ao vivo do mundo inteiro, direto da barra de tarefas do Windows 11: um w
 | Núcleo | API do Radio Browser, mapa embutido, estado salvo |
 | Player | MP3, AAC/AAC+, Ogg Opus e Vorbis; títulos ICY; volume, saída de áudio, teclas de mídia; opcionais no menu da barra: reconectar ao cair, dormir em 30 min (fade), gravar stream; scrobble ListenBrainz com `--listenbrainz <token>`; addon FLAC lossless configurável com `--addons add <url>` (toca a cópia sem perdas quando o addon casa a faixa, senão YouTube) |
 | Globo | Direct2D com inércia, zoom de 0,72× a 24×, pouso na estação mais próxima, temas claro e escuro |
-| Painel | letreiro BSK RADIO, globo compacto, busca, abas Mundo/Top/Gêneros/Idiomas/Músicas/Favoritos/Recentes (gênero/idioma abrem as estações deles; Músicas busca faixas do YouTube Music e toca com seek e fila automática), lista, letra sincronizada (tecla L ou menu da barra), player com barra de progresso nas faixas, logo da estação tingindo o destaque, página da estação no menu da barra, saída de áudio, atalhos, tema claro ou escuro da barra do Windows nas cores BSK |
+| Painel | letreiro BSK RADIO, globo compacto, busca, abas Mundo/Top/Gêneros/Idiomas/Músicas/Favoritos/Recentes (gênero/idioma abrem as estações deles; Músicas busca faixas do YouTube Music e toca com seek e fila automática), lista, letra sincronizada (tecla L), mixes do histórico (tecla M), player com barra de progresso nas faixas, logo da estação tingindo o destaque, página da estação no menu da barra, saída de áudio, atalhos, tema claro ou escuro da barra do Windows nas cores BSK |
 | Barra | widget com equalizador e nome da rádio, bandeja como alternativa, iniciar com o Windows, diagnóstico |
 
 ## Uso
