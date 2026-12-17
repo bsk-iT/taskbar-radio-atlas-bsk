@@ -1963,7 +1963,7 @@ impl App {
             Hit::Seek => {
                 let r = self.seek_rect();
                 if let Some(d) = self.status.duration_secs {
-                    self.player.seek_to((((x - r.x) / r.w).clamp(0.0, 1.0)) * d as f32) as u64);
+                    self.player.seek_to((((x - r.x) / r.w).clamp(0.0, 1.0) * d as f32) as u64);
                 }
             }
             Hit::Slider => {
