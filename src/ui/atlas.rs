@@ -991,6 +991,7 @@ mod tests {
             update_checked: String::new(),
             addons: Vec::new(),
             history: Vec::new(),
+            eq_preset: "flat".into(),
         });
         atlas.show_saved(Mode::Favorites);
         atlas.set_selection(Some(2), false);

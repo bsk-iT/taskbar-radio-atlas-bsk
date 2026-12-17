@@ -11,7 +11,7 @@ mod window;
 use std::io::Write;
 use std::process::ExitCode;
 
-use taskbar_radio_atlas_bsk::{addons, api::Client, model, paths, scrobble, state::StateStore};
+use taskbar_radio_atlas_bsk::{addons, api::Client, model, paths, player::eq::EqPreset, scrobble, state::StateStore};
 
 const USAGE: &str = "usage:
   taskbar-radio-atlas-bsk              open the panel (starting in the taskbar if needed)
@@ -30,6 +30,7 @@ const USAGE: &str = "usage:
   taskbar-radio-atlas-bsk --import <path>     merge M3U/JSON favorites
   taskbar-radio-atlas-bsk --listenbrainz <token|--off>
   taskbar-radio-atlas-bsk --addons [add <url>|remove <url>]
+  taskbar-radio-atlas-bsk --eq [flat|bass|vocal]
   taskbar-radio-atlas-bsk --state
   taskbar-radio-atlas-bsk --bench";
 
@@ -54,7 +55,7 @@ fn run(args: &[&str]) -> Result<(), String> {
     if args == ["--state"] {
         let state = StateStore::new().and_then(|store| store.load()).map_err(|e| e.to_string())?;
         println!(
-            "favorites: {}\nrecent: {}\nvolume: {}\noutput: {}\nallowFakeIp: {}\nreconnect: {}\nrecording: {}\nlistenbrainz: {}\nupdateChecked: {}\naddons: {}",
+            "favorites: {}\nrecent: {}\nvolume: {}\noutput: {}\nallowFakeIp: {}\nreconnect: {}\nrecording: {}\nlistenbrainz: {}\nupdateChecked: {}\neq: {}\naddons: {}",
             state.favorites.len(),
             state.recent.len(),
             state.volume,
@@ -64,6 +65,7 @@ fn run(args: &[&str]) -> Result<(), String> {
             state.recording,
             if state.listenbrainz_token.is_empty() { "off" } else { "on" },
             if state.update_checked.is_empty() { "(never)" } else { &state.update_checked },
+            state.eq_preset,
             state.addons.len()
         );
         return Ok(());
@@ -112,6 +114,18 @@ fn run(args: &[&str]) -> Result<(), String> {
         ["--addons", "remove", url] => {
             StateStore::new().map_err(|e| e.to_string())?.remove_addon(url).map_err(|e| e.to_string())?;
             println!("addon removido: {url}");
+            return Ok(());
+        }
+        ["--eq"] => {
+            let state = StateStore::new().and_then(|s| s.load()).map_err(|e| e.to_string())?;
+            println!("eq: {}", state.eq_preset);
+            return Ok(());
+        }
+        ["--eq", name] => {
+            let preset =
+                EqPreset::from_name(name).ok_or_else(|| "preset inválido: use flat, bass ou vocal".to_string())?;
+            StateStore::new().map_err(|e| e.to_string())?.set_eq(preset.name()).map_err(|e| e.to_string())?;
+            println!("eq: {}", preset.name());
             return Ok(());
         }
         ["--vote", uuid] => {
