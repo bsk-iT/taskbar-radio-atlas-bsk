@@ -100,7 +100,19 @@ fn run() -> Result<(), String> {
                 headers,
                 ..Default::default()
             };
-            let response = net::get(&choice.url, &opts).map_err(|e| e.to_string())?;
+            let mut retries = 0u32;
+            let response = loop {
+                let response = net::get(&choice.url, &opts).map_err(|e| e.to_string())?;
+                if matches!(response.status, 200 | 206) || !matches!(response.status, 403 | 429) {
+                    break response;
+                }
+                retries += 1;
+                println!("RESULT chunk_retry={retries} status={} offset={offset}", response.status);
+                if retries > 4 {
+                    return Err(format!("HTTP {}", response.status));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200 << (retries - 1)));
+            };
             println!("RESULT chunk_status={} bytes={} offset={offset} total={total:?}", response.status, response.body.len());
             if !matches!(response.status, 200 | 206) {
                 return Err(format!("HTTP {}", response.status));

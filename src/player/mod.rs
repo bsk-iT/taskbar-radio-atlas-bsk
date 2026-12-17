@@ -847,6 +847,8 @@ unsafe fn play_vod(id: u64, station: &Station, control: &Control, events: &Sende
     // A client can mint a URL the CDN then refuses (403 by client/IP): walk mint+download pairs.
     let client = crate::yt::Client::new();
     let mut errors = Vec::new();
+    // Two rounds: a fresh signed URL often succeeds where the previous session hit the limit.
+    for _round in 0..2 {
     for identity in &crate::yt::PLAYER_CLIENTS {
         let attempt = client
             .resolve_stream_with(&station.url, identity)
@@ -859,6 +861,7 @@ unsafe fn play_vod(id: u64, station: &Station, control: &Control, events: &Sende
             }
             Err(e) => errors.push(format!("{}: {e}", identity.name)),
         }
+    }
     }
     Err(errors.join(" · "))
 }
@@ -890,7 +893,21 @@ fn download_stream_temp(choice: &crate::yt::StreamChoice, stem: &str) -> Result<
             headers,
             ..Default::default()
         };
-        let response = net::get(&choice.url, &opts).map_err(|e| e.to_string())?;
+        // The CDN 403s after ~1 MiB of sequential ranges on one signed URL (session/burst
+        // limit): back off and retry the same chunk; the caller re-resolves on lasting failure.
+        let mut retries = 0u32;
+        let response = loop {
+            let response = net::get(&choice.url, &opts).map_err(|e| e.to_string())?;
+            if matches!(response.status, 200 | 206) || !matches!(response.status, 403 | 429) {
+                break response;
+            }
+            retries += 1;
+            if retries > 4 {
+                let _ = std::fs::remove_file(&path);
+                return Err(format!("HTTP {}", response.status));
+            }
+            thread::sleep(Duration::from_millis(200 << (retries - 1)));
+        };
         if !matches!(response.status, 200 | 206) {
             let _ = std::fs::remove_file(&path);
             return Err(format!("HTTP {}", response.status));
