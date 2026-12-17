@@ -85,6 +85,7 @@ enum Done {
     Outputs(std::result::Result<Vec<Output>, String>),
     TrackSearch(Request, std::result::Result<Vec<taskbar_radio_atlas_bsk::yt::Track>, String>),
     Lyrics(String, Option<taskbar_radio_atlas_bsk::lyrics::LyricsHit>),
+    PodcastFeed(std::result::Result<Vec<taskbar_radio_atlas_bsk::podcasts::Episode>, String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +217,7 @@ struct App {
     logo_requested: String,
     last_track: Option<LastTrack>,
     lyrics_requested: Option<String>,
+    last_podcast: Option<(String, u64)>,
     country_stamp: Option<SystemTime>,
     tx: Sender<Done>,
     rx: Receiver<Done>,
@@ -470,6 +472,7 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
         expanding: false,
         last_track: None,
         lyrics_requested: None,
+        last_podcast: None,
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     with_app(|app| {
@@ -558,6 +561,15 @@ pub fn bar_volume(step: i32) {
 
 pub fn copy_text(text: &str) -> bool {
     with_app(|app| unsafe { copy_to_clipboard(app.hwnd, text).is_ok() })
+}
+
+/// Open the panel on the podcast subscriptions surface (widget menu entry).
+pub fn show_podcasts() {
+    show();
+    with_app(|app| {
+        app.open_podcasts();
+        app.invalidate();
+    });
 }
 
 /// Open the panel on the history mixes surface (widget menu entry).
@@ -955,6 +967,31 @@ impl App {
                     self.player_error.clear();
                     self.player.play_tracks(tracks, index);
                 }
+                Effect::FetchPodcast(url) => {
+                    let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
+                    std::thread::spawn(move || {
+                        let result = taskbar_radio_atlas_bsk::podcasts::fetch_feed(&url).map(|feed| feed.episodes);
+                        let _ = tx.send(Done::PodcastFeed(result));
+                        unsafe {
+                            let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
+                        }
+                    });
+                }
+                Effect::PlayPodcasts(episodes, index) => {
+                    self.player_error.clear();
+                    if let Some(episode) = episodes.get(index) {
+                        let hint = self
+                            .store
+                            .as_ref()
+                            .and_then(|s| s.load().ok())
+                            .and_then(|state| {
+                                state.podcast_progress.iter().find(|p| p.url == episode.url).map(|p| p.position_secs)
+                            })
+                            .unwrap_or(0);
+                        self.player.set_resume_hint(hint);
+                    }
+                    self.player.play_podcasts(episodes, index);
+                }
                 Effect::SearchText(text) => self.deferred.push(Deferred::EditText(text)),
             }
         }
@@ -1040,6 +1077,16 @@ impl App {
                         self.schedule_expansion(1200);
                     }
                     self.run_effects(effects);
+                }
+                Done::PodcastFeed(result) => {
+                    match result {
+                        Ok(episodes) => self.atlas.apply_podcast_feed(episodes),
+                        Err(e) => {
+                            crate::diag::event("catalog", &e);
+                            self.atlas.apply_podcast_error(e);
+                        }
+                    }
+                    self.invalidate();
                 }
                 Done::Lyrics(key, hit) => {
                     if self.lyrics_requested.as_ref() == Some(&key) {
@@ -1127,6 +1174,34 @@ impl App {
 
     fn saved_flags(&self) -> (bool, bool) {
         self.store.as_ref().and_then(|s| s.load().ok()).map(|s| (s.reconnect, s.recording)).unwrap_or((false, false))
+    }
+
+    fn open_podcasts(&mut self) {
+        let subs = self
+            .store
+            .as_ref()
+            .and_then(|s| s.load().ok())
+            .map(|state| state.podcasts)
+            .unwrap_or_default();
+        let effects = self.atlas.show_podcasts(subs);
+        self.run_effects(effects);
+    }
+
+    /// Persist the resume position when a podcast stops, pauses or errors out.
+    fn track_podcast_progress(&mut self, status: &Status) {
+        let Some(station) = status.station.as_ref() else { return };
+        let Some(url) = station.url.strip_prefix("pod:") else { return };
+        if status.loaded && !status.paused {
+            self.last_podcast = Some((url.to_owned(), status.position_secs));
+            return;
+        }
+        if let Some((saved_url, position)) = self.last_podcast.take() {
+            if saved_url == url && position > 0 {
+                if let Some(store) = &self.store {
+                    let _ = store.save_podcast_progress(&saved_url, position, epoch_secs());
+                }
+            }
+        }
     }
 
     /// Fetch lyrics for the current track once per artist+title (disc cache inside the fetcher).
@@ -1255,6 +1330,7 @@ impl App {
             self.clicked.clear();
         }
         self.scrobble_track(&status);
+        self.track_podcast_progress(&status);
         self.request_lyrics();
         if self.atlas.mode() == Mode::Lyrics {
             // VOD knows the position; live radio only knows time since the ICY title changed.
@@ -1440,6 +1516,7 @@ impl App {
             || station.uuid.starts_with("lang:")
             || station.uuid.starts_with("lyr:")
             || station.uuid.starts_with("mix:")
+            || station.uuid.starts_with("podfeed:")
         {
             return;
         }
@@ -1857,6 +1934,15 @@ impl App {
             }
             VK_RETURN => self.play_selected(),
             VK_SPACE => self.play_pause(),
+            VK_P => {
+                let effects = if matches!(self.atlas.mode(), Mode::Podcasts | Mode::PodcastEpisodes) {
+                    self.atlas.show_world(false)
+                } else {
+                    self.open_podcasts();
+                    Vec::new()
+                };
+                self.run_effects(effects);
+            }
             VK_M => {
                 let effects = if matches!(self.atlas.mode(), Mode::Mixes | Mode::MixList) {
                     self.atlas.show_world(false)

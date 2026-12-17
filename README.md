@@ -23,7 +23,7 @@ Rádios ao vivo do mundo inteiro, direto da barra de tarefas do Windows 11: um w
 | Núcleo | API do Radio Browser, mapa embutido, estado salvo |
 | Player | MP3, AAC/AAC+, Ogg Opus e Vorbis; títulos ICY; volume, saída de áudio, teclas de mídia; opcionais no menu da barra: reconectar ao cair, dormir em 30 min (fade), gravar stream; scrobble ListenBrainz com `--listenbrainz <token>`; addon FLAC lossless configurável com `--addons add <url>` (toca a cópia sem perdas quando o addon casa a faixa, senão YouTube); EQ por presets (plano/graves/vocal no menu da barra ou `--eq`) |
 | Globo | Direct2D com inércia, zoom de 0,72× a 24×, pouso na estação mais próxima, temas claro e escuro |
-| Painel | letreiro BSK RADIO, globo compacto, busca, abas Mundo/Top/Gêneros/Idiomas/Músicas/Favoritos/Recentes (gênero/idioma abrem as estações deles; Músicas busca faixas do YouTube Music e toca com seek e fila automática), lista, letra sincronizada (tecla L), mixes do histórico (tecla M), player com barra de progresso nas faixas, logo da estação tingindo o destaque, página da estação no menu da barra, saída de áudio, atalhos, tema claro ou escuro da barra do Windows nas cores BSK |
+| Painel | letreiro BSK RADIO, globo compacto, busca, abas Mundo/Top/Gêneros/Idiomas/Músicas/Favoritos/Recentes (gênero/idioma abrem as estações deles; Músicas busca faixas do YouTube Music e toca com seek e fila automática), lista, letra sincronizada (tecla L), podcasts com resume (tecla P), mixes do histórico (tecla M), player com barra de progresso nas faixas, logo da estação tingindo o destaque, página da estação no menu da barra, saída de áudio, atalhos, tema claro ou escuro da barra do Windows nas cores BSK |
 | Barra | widget com equalizador e nome da rádio, bandeja como alternativa, iniciar com o Windows, diagnóstico |
 
 ## Uso
@@ -66,6 +66,7 @@ taskbar-radio-atlas-bsk.exe --vote <uuid>
 taskbar-radio-atlas-bsk.exe --export <path>     favoritos em M3U
 taskbar-radio-atlas-bsk.exe --import <path>     importar favoritos (M3U ou JSON)
 taskbar-radio-atlas-bsk.exe --listenbrainz <token|--off>
+taskbar-radio-atlas-bsk.exe --podcasts add <url> | remove <url>
 taskbar-radio-atlas-bsk.exe --state
 taskbar-radio-atlas-bsk.exe --bench
 ```

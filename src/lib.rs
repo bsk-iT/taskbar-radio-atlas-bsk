@@ -9,6 +9,7 @@ pub mod model;
 pub mod net;
 pub mod netguard;
 pub mod paths;
+pub mod podcasts;
 pub mod player;
 pub mod scrobble;
 pub mod smtc;

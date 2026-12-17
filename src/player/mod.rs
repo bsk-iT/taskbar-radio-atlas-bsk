@@ -85,6 +85,8 @@ enum Command {
     ToggleMute,
     Output(String),
     SetEq(u8),
+    PlayPodcasts(Vec<crate::podcasts::Episode>, usize),
+    SetResumeHint(u64),
     SetAddons(Vec<crate::state::AddonEntry>),
     PlayTracks(Vec<crate::yt::Track>, usize),
     AppendTracks(u64, Vec<crate::yt::Track>),
@@ -146,6 +148,7 @@ struct Settings {
     source_label: Mutex<String>,
     duration_hint: AtomicU64,
     eq_preset: AtomicU8,
+    resume_hint: AtomicU64,
 }
 impl Settings {
     /// mpv's volume curve: cubic, so the slider feels even. The sleep fade multiplies on top,
@@ -225,6 +228,7 @@ impl Player {
             source_label: Mutex::new(String::new()),
             duration_hint: AtomicU64::new(0),
             eq_preset: AtomicU8::new(0),
+            resume_hint: AtomicU64::new(0),
         });
         let (tx, rx) = mpsc::channel();
         let published = Arc::new(Published { status: Mutex::new(Status::default()), notify: Box::new(notify) });
@@ -330,6 +334,14 @@ impl Player {
     /// EQ preset by id (0 flat, 1 bass, 2 vocal); applied live to the running stream.
     pub fn set_eq_preset(&self, preset: u8) {
         self.send(Command::SetEq(preset.min(2)));
+    }
+    /// Play podcast episodes (VOD slots) starting at `index`.
+    pub fn play_podcasts(&self, episodes: Vec<crate::podcasts::Episode>, index: usize) {
+        self.send(Command::PlayPodcasts(episodes, index));
+    }
+    /// Resume position for the next podcast play, in seconds (consumed by the session).
+    pub fn set_resume_hint(&self, secs: u64) {
+        self.send(Command::SetResumeHint(secs));
     }
     /// Stops playback and ends the controller thread.
     pub fn quit(&self) {
@@ -511,6 +523,16 @@ impl Engine {
             }
             Command::SetAddons(addons) => *self.settings.addons.lock().unwrap() = addons,
             Command::SetEq(preset) => self.settings.eq_preset.store(preset.min(2), Relaxed),
+            Command::SetResumeHint(secs) => self.settings.resume_hint.store(secs, Relaxed),
+            Command::PlayPodcasts(episodes, index) => {
+                if !episodes.is_empty() {
+                    self.durations = episodes.iter().map(|e| e.duration_secs).collect();
+                    self.queue = episodes.iter().map(crate::podcasts::Episode::to_station).collect();
+                    self.position = index.min(self.queue.len() - 1);
+                    self.reset_retry();
+                    self.start();
+                }
+            }
             Command::SetReconnect(on) => self.reconnect = on,
             Command::SetRecording(on) => self.settings.recording.store(on, Relaxed),
             Command::SleepSet(duration) => self.apply_sleep(duration),
@@ -749,7 +771,7 @@ fn run_session(id: u64, station: Station, control: Arc<Control>, events: Sender<
     // Releases the socket now, so the network thread ends even if it is blocked in a read.
     control.cancel.cancel();
     if !control.stopped() {
-        if result.is_ok() && is_video_id(&station.url) {
+        if result.is_ok() && (is_video_id(&station.url) || station.url.starts_with("pod:")) {
             let _ = events.send(Command::TrackEnded(id));
         } else {
             let detail = result.err().unwrap_or_else(|| "stream ended".into());
@@ -783,6 +805,9 @@ unsafe fn play_station(id: u64, station: &Station, control: &Control, events: &S
     let _com = Com::init()?;
     if is_video_id(&station.url) {
         return play_vod(id, station, control, events);
+    }
+    if station.url.starts_with("pod:") {
+        return play_podcast(id, station, control, events);
     }
     // Read per play, like the original reads state.json on each action.
     let allow_fake_ip = StateStore::new().and_then(|s| s.allow_fake_ip()).unwrap_or(false);
@@ -1059,6 +1084,43 @@ fn download_ranges(
     Ok(())
 }
 
+fn podcast_ext(url: &str) -> &'static str {
+    let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    for ext in ["mp3", "m4a", "ogg", "wav"] {
+        if path.ends_with(ext) {
+            return match ext {
+                "mp3" => "mp3",
+                "m4a" => "m4a",
+                "ogg" => "ogg",
+                _ => "wav",
+            };
+        }
+    }
+    "bin"
+}
+
+/// Podcast episode session: IMFSourceReader over the file URL directly, falling back to a
+/// full download when the host refuses MF's opener. A stored resume hint seeds the first seek.
+unsafe fn play_podcast(id: u64, station: &Station, control: &Control, events: &Sender<Command>) -> Result<(), String> {
+    let url = &station.url[4..];
+    let hint = control.settings.resume_hint.swap(0, Relaxed);
+    if hint > 0 {
+        *control.settings.seek_request.lock().unwrap() = Some(hint);
+    }
+    let wide = HSTRING::from(url);
+    let direct = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None);
+    match direct {
+        Ok(reader) => play_reader(id, station, control, events, reader),
+        Err(_) => {
+            let stem = format!("pod-{}", station.uuid.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(48).collect::<String>());
+            let path = download_url_temp(url, &[], &stem, podcast_ext(url), || Err("sem re-resolve".into()))?;
+            let result = play_vod_file(id, station, control, events, &path);
+            let _ = std::fs::remove_file(path);
+            result
+        }
+    }
+}
+
 unsafe fn play_vod_file(
     id: u64,
     station: &Station,
@@ -1069,6 +1131,16 @@ unsafe fn play_vod_file(
     let path_text = path.to_string_lossy();
     let wide = HSTRING::from(path_text.as_ref());
     let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).map_err(hr)?;
+    play_reader(id, station, control, events, reader)
+}
+
+unsafe fn play_reader(
+    id: u64,
+    station: &Station,
+    control: &Control,
+    events: &Sender<Command>,
+    reader: IMFSourceReader,
+) -> Result<(), String> {
     let native = reader.GetNativeMediaType(0, 0).map_err(hr)?;
     let rate = native.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).map_err(hr)?;
     let channels = native.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).map_err(hr)?;
@@ -1254,6 +1326,7 @@ mod tests {
                 source_label: Mutex::new(String::new()),
                 duration_hint: AtomicU64::new(0),
                 eq_preset: AtomicU8::new(0),
+                resume_hint: AtomicU64::new(0),
             }),
             tx,
         }
