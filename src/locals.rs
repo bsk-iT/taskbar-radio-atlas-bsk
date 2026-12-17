@@ -56,11 +56,8 @@ fn station_from_path(path: &Path) -> Station {
         .map(|s| s.to_string_lossy().trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Sem título".into());
-    let artist = path
-        .parent()
-        .and_then(|p| p.file_name())
-        .map(|s| s.to_string_lossy().trim().to_owned())
-        .unwrap_or_default();
+    let artist =
+        path.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().trim().to_owned()).unwrap_or_default();
     let path_text = path.to_string_lossy().into_owned();
     Station {
         uuid: path_text.clone(),

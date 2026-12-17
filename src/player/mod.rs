@@ -778,7 +778,9 @@ fn run_session(id: u64, station: Station, control: Arc<Control>, events: Sender<
     // Releases the socket now, so the network thread ends even if it is blocked in a read.
     control.cancel.cancel();
     if !control.stopped() {
-        if result.is_ok() && (is_video_id(&station.url) || station.url.starts_with("pod:") || station.url.starts_with("file:")) {
+        if result.is_ok()
+            && (is_video_id(&station.url) || station.url.starts_with("pod:") || station.url.starts_with("file:"))
+        {
             let _ = events.send(Command::TrackEnded(id));
         } else {
             let detail = result.err().unwrap_or_else(|| "stream ended".into());
