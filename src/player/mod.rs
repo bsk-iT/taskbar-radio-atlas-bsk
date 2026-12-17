@@ -1170,7 +1170,7 @@ unsafe fn play_reader(
     // Probed duration feeds the seekbar when the queue slot does not know one (local files).
     // Presentation attributes live on MF_SOURCE_READER_MEDIASOURCE; MF_PD_DURATION is
     // VT_UI8 (21) hns units — read the COM union by layout (VT_I8 = 20 also accepted).
-    if let Ok(probe) = reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0, &MF_PD_DURATION) {
+    if let Ok(probe) = reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION) {
         let hns = unsafe {
             let base = &probe as *const windows::core::PROPVARIANT as *const u8;
             match std::ptr::read_unaligned(base.cast::<u16>()) {
