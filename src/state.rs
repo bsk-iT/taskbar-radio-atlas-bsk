@@ -443,24 +443,24 @@ fn valid_day(day: &str) -> bool {
 
 /// History entries are validated strictly (a malformed entry invalidates the file, like favorites).
 fn decode_history(
-    path: &std::path::PathBuf,
+    path: &std::path::Path,
     value: Option<&Value>,
 ) -> Result<Vec<crate::model::PlayEntry>, StateError> {
     let Some(Value::Array(rows)) = value else {
         return match value {
             None | Some(Value::Null) => Ok(Vec::new()),
-            _ => Err(StateError::InvalidState { path: path.clone() }),
+            _ => Err(StateError::InvalidState { path: path.to_path_buf() }),
         };
     };
     let mut entries = Vec::new();
     for row in rows.iter().take(1_000) {
         let station: Station = serde_json::from_value(row.get("station").cloned().unwrap_or(Value::Null))
-            .map_err(|_| StateError::InvalidState { path: path.clone() })?;
+            .map_err(|_| StateError::InvalidState { path: path.to_path_buf() })?;
         let at = row
             .get("at")
             .and_then(Value::as_u64)
             .filter(|at| *at > 0)
-            .ok_or(StateError::InvalidState { path: path.clone() })?;
+            .ok_or(StateError::InvalidState { path: path.to_path_buf() })?;
         if !station.uuid.is_empty() {
             entries.push(crate::model::PlayEntry { station, at });
         }
