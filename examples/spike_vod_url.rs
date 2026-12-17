@@ -76,38 +76,11 @@ fn run() -> Result<(), String> {
     }
     let choice = chosen.ok_or("nenhum cliente com mídia acessível")?;
     println!("RESULT resolved client={} itag={} mime={}", choice.client_name, choice.itag, choice.mime);
-    // Debug: parameter NAMES of the signed URL (no values) — sq/range/rn shape the CDN rules.
-    let param_names: Vec<&str> = choice
-        .url
-        .split('?')
-        .nth(1)
-        .map(|q| q.split('&').filter_map(|kv| kv.split('=').next()).collect())
-        .unwrap_or_default();
-    println!("RESULT url_params={param_names:?}");
-    // Repeatability probes: same offset twice, then a small range at chunk-1 offset.
-    for (label, range, url) in [
-        ("repeat0_512k", "bytes=0-524287".to_string(), choice.url.clone()),
-        ("off512k_small", "bytes=524288-526335".to_string(), choice.url.clone()),
-        ("off512k_urlparam", "bytes=524288-1048575".to_string(), format!("{}&range=bytes=524288-1048575", choice.url)),
-    ] {
-        let mut headers = choice.media_headers.clone();
-        headers.push(("Range".to_owned(), range));
-        let opts = net::Options {
-            connect_timeout: std::time::Duration::from_secs(10),
-            timeout: std::time::Duration::from_secs(30),
-            max_body: 4_194_304,
-            https_only: true,
-            headers,
-            ..Default::default()
-        };
-        let probe = net::get(&url, &opts).map(|r| (r.status, r.body.len()));
-        println!("RESULT repeat_probe {label} -> {probe:?}");
-    }
     let _com = unsafe { Com::init().map_err(hr)? };
-    // 512 KiB ranges: bare/open-ended full GETs and 1 MiB ranges get 403 from googlevideo,
-    // 512 KiB passed the CI sweep (run 50055037691).
-    const SMALL: u64 = 512 * 1024;
-    const CHUNK: u64 = 512 * 1024;
+    // 64 KiB ranges: long ranges get 403 from googlevideo at any offset (CI probes,
+    // runs 50055037691/50055899730); small ranges at nonzero offsets stay 206.
+    const SMALL: u64 = 64 * 1024;
+    const CHUNK: u64 = 64 * 1024;
     let path = std::env::temp_dir().join(format!("spike-vod-url-{}.bin", std::process::id()));
     {
         use std::io::Write;
