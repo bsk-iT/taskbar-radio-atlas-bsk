@@ -819,6 +819,7 @@ unsafe fn play_station(id: u64, station: &Station, control: &Control, events: &S
         return play_podcast(id, station, control, events);
     }
     if let Some(path) = station.url.strip_prefix("file:") {
+        apply_resume_hint(control);
         return play_vod_file(id, station, control, events, std::path::Path::new(path));
     }
     // Read per play, like the original reads state.json on each action.
@@ -1111,14 +1112,19 @@ fn podcast_ext(url: &str) -> &'static str {
     "bin"
 }
 
-/// Podcast episode session: IMFSourceReader over the file URL directly, falling back to a
-/// full download when the host refuses MF's opener. A stored resume hint seeds the first seek.
-unsafe fn play_podcast(id: u64, station: &Station, control: &Control, events: &Sender<Command>) -> Result<(), String> {
-    let url = &station.url[4..];
+/// Move a stored resume hint into the seek queue (consumed by the session loop's seek handling).
+fn apply_resume_hint(control: &Control) {
     let hint = control.settings.resume_hint.swap(0, Relaxed);
     if hint > 0 {
         *control.settings.seek_request.lock().unwrap() = Some(hint);
     }
+}
+
+/// Podcast episode session: IMFSourceReader over the file URL directly, falling back to a
+/// full download when the host refuses MF's opener. A stored resume hint seeds the first seek.
+unsafe fn play_podcast(id: u64, station: &Station, control: &Control, events: &Sender<Command>) -> Result<(), String> {
+    let url = &station.url[4..];
+    apply_resume_hint(control);
     let wide = HSTRING::from(url);
     let direct = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None);
     match direct {
@@ -1162,18 +1168,19 @@ unsafe fn play_reader(
     reader: IMFSourceReader,
 ) -> Result<(), String> {
     // Probed duration feeds the seekbar when the queue slot does not know one (local files).
-    if let Ok(probe) = reader.GetPresentationAttribute(0, &MF_PD_DURATION) {
-        // COM PROPVARIANT layout: VARTYPE (u16) first, then the 8-byte union. VT_I8 = 20.
+    // Presentation attributes live on MF_SOURCE_READER_MEDIASOURCE; MF_PD_DURATION is
+    // VT_UI8 (21) hns units — read the COM union by layout (VT_I8 = 20 also accepted).
+    if let Ok(probe) = reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, &MF_PD_DURATION) {
         let hns = unsafe {
             let base = &probe as *const windows::core::PROPVARIANT as *const u8;
-            if std::ptr::read_unaligned(base.cast::<u16>()) == 20 {
-                std::ptr::read_unaligned(base.add(8).cast::<i64>())
-            } else {
-                0
+            match std::ptr::read_unaligned(base.cast::<u16>()) {
+                20 => std::ptr::read_unaligned(base.add(8).cast::<i64>()).max(0) as u64,
+                21 => std::ptr::read_unaligned(base.add(8).cast::<u64>()),
+                _ => 0,
             }
         };
         if hns > 0 {
-            control.settings.duration_hint.store((hns / 10_000_000) as u64, Relaxed);
+            control.settings.duration_hint.store(hns / 10_000_000, Relaxed);
         }
     }
     let native = reader.GetNativeMediaType(0, 0).map_err(hr)?;
