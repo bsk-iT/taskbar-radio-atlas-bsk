@@ -448,14 +448,16 @@ impl Engine {
                 *self.settings.output.lock().unwrap() = id;
                 self.settings.output_epoch.fetch_add(1, Relaxed);
             }
-            Command::PlayTracks(tracks, index) if !tracks.is_empty() => {
-                self.durations = tracks.iter().map(|t| t.duration_secs).collect();
-                let seed = tracks[index.min(tracks.len() - 1)].video_id.clone();
-                self.queue = tracks.iter().map(crate::yt::Track::to_station).collect();
-                self.position = index.min(self.queue.len() - 1);
-                self.reset_retry();
-                self.start();
-                self.spawn_next_fetch(seed);
+            Command::PlayTracks(tracks, index) => {
+                if !tracks.is_empty() {
+                    self.durations = tracks.iter().map(|t| t.duration_secs).collect();
+                    let seed = tracks[index.min(tracks.len() - 1)].video_id.clone();
+                    self.queue = tracks.iter().map(crate::yt::Track::to_station).collect();
+                    self.position = index.min(self.queue.len() - 1);
+                    self.reset_retry();
+                    self.start();
+                    self.spawn_next_fetch(seed);
+                }
             }
             Command::AppendTracks(tracks) => {
                 for track in tracks {
