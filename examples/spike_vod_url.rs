@@ -9,6 +9,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 use taskbar_radio_atlas_bsk::{net, yt::Client};
+use std::io::Read;
 
 fn hr(e: Error) -> String {
     format!("{} (0x{:08X})", e.message().trim(), e.code().0 as u32)
@@ -43,7 +44,37 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let video_id = std::env::args().nth(1).unwrap_or_else(|| "dQw4w9WgXcQ".to_owned());
-    let choice = Client::new().resolve_stream(&video_id)?;
+    let client = Client::new();
+    // Warm the anonymous session like spike_innertube does, then probe each client's media.
+    let _ = client.search("a-ha take on me");
+    let mut chosen = None;
+    for identity in &taskbar_radio_atlas_bsk::yt::PLAYER_CLIENTS {
+        match client.resolve_stream_with(&video_id, identity) {
+            Ok(choice) => {
+                let mut headers = choice.media_headers.clone();
+                headers.push(("Range".to_owned(), "bytes=0-2047".to_owned()));
+                let opts = net::Options {
+                    connect_timeout: std::time::Duration::from_secs(10),
+                    timeout: std::time::Duration::from_secs(30),
+                    max_body: 4_194_304,
+                    https_only: true,
+                    headers,
+                    ..Default::default()
+                };
+                let probe = net::open(&choice.url, &opts).map(|mut s| {
+                    let mut buf = [0u8; 16];
+                    let n = s.reader.read(&mut buf).unwrap_or(0);
+                    (s.status, n)
+                });
+                println!("RESULT probe client={} itag={} probe={probe:?}", choice.client_name, choice.itag);
+                if matches!(probe, Ok((200 | 206, n)) if n > 0) && chosen.is_none() {
+                    chosen = Some(choice);
+                }
+            }
+            Err(e) => println!("RESULT probe client={} resolve_err={e}", identity.name),
+        }
+    }
+    let choice = chosen.ok_or("nenhum cliente com mídia acessível")?;
     println!("RESULT resolved client={} itag={} mime={}", choice.client_name, choice.itag, choice.mime);
     let _com = unsafe { Com::init().map_err(hr)? };
     // Bounded ranges in 4 MiB chunks: bare/open-ended full GETs get 403 from googlevideo.

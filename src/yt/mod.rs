@@ -311,11 +311,16 @@ impl Client {
         serde_json::from_slice(&response.body).map_err(|e| e.to_string())
     }
 
+    /// Resolve with one specific client identity.
+    pub fn resolve_stream_with(&self, video_id: &str, client: &PlayerClient) -> Result<StreamChoice, String> {
+        self.post_player(client, video_id).and_then(|r| parse_direct_audio(&r, client))
+    }
+
     /// Walk the direct-URL clients until one answers with a playable direct audio format.
     pub fn resolve_stream(&self, video_id: &str) -> Result<StreamChoice, String> {
         let mut errors = Vec::new();
         for client in &PLAYER_CLIENTS {
-            match self.post_player(client, video_id).and_then(|r| parse_direct_audio(&r, client)) {
+            match self.resolve_stream_with(video_id, client) {
                 Ok(choice) => return Ok(choice),
                 Err(e) => errors.push(format!("{}: {e}", client.name)),
             }

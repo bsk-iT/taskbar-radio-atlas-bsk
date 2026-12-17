@@ -844,11 +844,23 @@ pub(crate) fn is_video_id(url: &str) -> bool {
 /// startup latency for simplicity; upgrade path is a custom IMFByteStream over `net`.
 /// Recording tee does not apply (bytes reach us post-decode as PCM).
 unsafe fn play_vod(id: u64, station: &Station, control: &Control, events: &Sender<Command>) -> Result<(), String> {
-    let choice = crate::yt::Client::new().resolve_stream(&station.url)?;
-    let path = download_stream_temp(&choice, &station.uuid)?;
-    let result = play_vod_file(id, station, control, events, &path);
-    let _ = std::fs::remove_file(&path);
-    result
+    // A client can mint a URL the CDN then refuses (403 by client/IP): walk mint+download pairs.
+    let client = crate::yt::Client::new();
+    let mut errors = Vec::new();
+    for identity in &crate::yt::PLAYER_CLIENTS {
+        let attempt = client
+            .resolve_stream_with(&station.url, identity)
+            .and_then(|choice| download_stream_temp(&choice, &station.uuid).map(|path| (choice, path)));
+        match attempt {
+            Ok((_, path)) => {
+                let result = play_vod_file(id, station, control, events, &path);
+                let _ = std::fs::remove_file(&path);
+                return result;
+            }
+            Err(e) => errors.push(format!("{}: {e}", identity.name)),
+        }
+    }
+    Err(errors.join(" · "))
 }
 
 fn download_stream_temp(choice: &crate::yt::StreamChoice, stem: &str) -> Result<std::path::PathBuf, String> {
