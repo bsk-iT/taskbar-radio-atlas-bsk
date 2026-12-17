@@ -44,3 +44,16 @@ Saída esperada: linhas `RESULT`, exit 1 na primeira falha.
   atualiza o `Cargo.lock` localmente. Sem cargo neste PC de desenvolvimento, o CI com `--locked`
   não aceita a dependência nova.
 - SABR/PoToken, login, fila VOD: escopo da F9.
+
+## Adendo F9 (sessão VOD no player, 2026-12-17)
+
+- A branch VOD resolve a faixa, baixa o stream em ranges e decodifica o arquivo finito com o
+  mesmo `IMFSourceReader` deste spike. O caminho está ligado ao player (`play_vod`), com fila
+  semeada pelo `next` e avanço automático no fim natural da faixa.
+- O CDN do googlevideo recusa ranges longos (403 a partir de ~512 KiB–1 MiB conforme o offset)
+  e impõe um teto de bytes por URL/IP em datacenter (~917 KiB observados, determinístico):
+  URL fresca no mesmo offset também leva 403. O download usa ranges de 64 KiB clampados pelo
+  `Content-Range`, retry com backoff e re-resolve no teto — em IP residencial o download cheio
+  é o comportamento esperado (a limitação medida é do IP de datacenter do CI).
+- MF abrindo a URL direto leva `0x80070005` sem os headers do cliente que cunhou a URL; por
+  isso o download passa pelo `net` do app com esses headers.
