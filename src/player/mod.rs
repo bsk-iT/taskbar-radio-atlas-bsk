@@ -838,12 +838,46 @@ pub(crate) fn is_video_id(url: &str) -> bool {
     url.len() == 11 && url.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-/// VOD session (F8 spike path): resolve the track to a direct stream, then decode it with
-/// IMFSourceReader — finite, seekable, no demux of our own. Recording tee does not apply here
-/// (bytes reach us post-decode as PCM).
+/// VOD session (F8 spike path): resolve the track, download it with the minting client's
+/// headers (MF's own HTTP opener is refused by googlevideo without them), then decode the
+/// finite temp file with IMFSourceReader. Shortcut: full download before first sample trades
+/// startup latency for simplicity; upgrade path is a custom IMFByteStream over `net`.
+/// Recording tee does not apply (bytes reach us post-decode as PCM).
 unsafe fn play_vod(id: u64, station: &Station, control: &Control, events: &Sender<Command>) -> Result<(), String> {
     let choice = crate::yt::Client::new().resolve_stream(&station.url)?;
-    let wide = HSTRING::from(&choice.url);
+    let path = download_stream_temp(&choice, &station.uuid)?;
+    let result = play_vod_file(id, station, control, events, &path);
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+fn download_stream_temp(choice: &crate::yt::StreamChoice, stem: &str) -> Result<std::path::PathBuf, String> {
+    let opts = net::Options {
+        connect_timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(180),
+        max_body: 256 * 1024 * 1024,
+        https_only: true,
+        headers: choice.media_headers.clone(),
+        ..Default::default()
+    };
+    let response = net::get(&choice.url, &opts).map_err(|e| e.to_string())?;
+    if !(200..300).contains(&response.status) {
+        return Err(format!("HTTP {}", response.status));
+    }
+    let path = std::env::temp_dir().join(format!("radio-vod-{}-{stem}.bin", std::process::id()));
+    std::fs::write(&path, &response.body).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+unsafe fn play_vod_file(
+    id: u64,
+    station: &Station,
+    control: &Control,
+    events: &Sender<Command>,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let path_text = path.to_string_lossy();
+    let wide = HSTRING::from(path_text.as_ref());
     let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).map_err(hr)?;
     let native = reader.GetNativeMediaType(0, 0).map_err(hr)?;
     let rate = native.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).map_err(hr)?;

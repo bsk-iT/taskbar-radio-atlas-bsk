@@ -1,13 +1,14 @@
-//! F9 spike (throwaway): can IMFSourceReader open the resolved googlevideo URL directly
-//! (no custom byte stream, no client headers) and seek inside it? This decides the VOD
-//! session transport in `player::play_vod`. Prints `RESULT`, exit 1 on first failure.
+//! F9 spike (throwaway): MF's own HTTP opener is refused by googlevideo without the minting
+//! client's headers (0x80070005, CI run 49883120713-era), so this downloads the resolved
+//! stream through the app's `net` layer (with headers) to a temp file and proves the
+//! SourceReader decode+seek path the VOD session uses. Prints `RESULT`, exit 1 on failure.
 //! Usage: `spike_vod_url [videoId]` (default: dQw4w9WgXcQ).
 
 use windows::core::{Error, HSTRING, PCWSTR};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-use taskbar_radio_atlas_bsk::yt::Client;
+use taskbar_radio_atlas_bsk::{net, yt::Client};
 
 fn hr(e: Error) -> String {
     format!("{} (0x{:08X})", e.message().trim(), e.code().0 as u32)
@@ -45,7 +46,20 @@ fn run() -> Result<(), String> {
     let choice = Client::new().resolve_stream(&video_id)?;
     println!("RESULT resolved client={} itag={} mime={}", choice.client_name, choice.itag, choice.mime);
     let _com = unsafe { Com::init().map_err(hr)? };
-    let wide = HSTRING::from(&choice.url);
+    let opts = net::Options {
+        connect_timeout: std::time::Duration::from_secs(10),
+        timeout: std::time::Duration::from_secs(180),
+        max_body: 256 * 1024 * 1024,
+        https_only: true,
+        headers: choice.media_headers.clone(),
+        ..Default::default()
+    };
+    let response = net::get(&choice.url, &opts).map_err(|e| e.to_string())?;
+    println!("RESULT downloaded_status={} bytes={}", response.status, response.body.len());
+    let path = std::env::temp_dir().join(format!("spike-vod-url-{}.bin", std::process::id()));
+    std::fs::write(&path, &response.body).map_err(|e| e.to_string())?;
+    let path_text = path.to_string_lossy();
+    let wide = HSTRING::from(path_text.as_ref());
     let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).map_err(hr)? };
     let (rate, channels) = unsafe {
         let native = reader.GetNativeMediaType(0, 0).map_err(hr)?;
