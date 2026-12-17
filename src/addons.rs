@@ -70,23 +70,30 @@ fn format_rate(rate_hz: u32) -> String {
 }
 
 /// Normalize a user-pasted service root or manifest URL to a base ending in `/`.
-/// HTTPS only, except loopback on this machine (plain http to a local service never leaves it).
+/// HTTPS public hosts only: loopback/private targets are refused here (and again by the
+/// SSRF guard at connect time), so a local dev addon must be exposed over HTTPS to be used.
 pub fn normalize_base(raw: &str) -> Option<String> {
     let raw = raw.trim();
     let (scheme, rest) = raw.split_once("://")?;
-    let scheme = scheme.to_ascii_lowercase();
+    if scheme.to_ascii_lowercase() != "https" {
+        return None;
+    }
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
     };
-    if hostport.is_empty() || hostport.contains('@') || path.contains(['#', '?'].as_ref()) && !path.starts_with('/') {
+    if hostport.is_empty() || hostport.contains('@') {
         return None;
     }
-    let host = hostport.trim_start_matches('[').split(']').next().unwrap_or(hostport).split(':').next().unwrap_or("");
-    let loopback = host == "localhost" || host == "::1" || host.starts_with("127.");
-    if scheme != "https" && !(scheme == "http" && loopback) {
+    let host = if let Some(rest) = hostport.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        hostport.split(':').next().unwrap_or(hostport)
+    };
+    if host == "localhost" || host == "::1" || host.starts_with("127.") {
         return None;
     }
+    let scheme = "https";
     let mut base = format!("{scheme}://{hostport}{path}");
     for suffix in ["/manifest.json", "manifest.json"] {
         if let Some(stripped) = base.to_ascii_lowercase().strip_suffix(suffix) {
@@ -105,7 +112,7 @@ fn options() -> net::Options {
         connect_timeout: Duration::from_secs(5),
         timeout: Duration::from_secs(15),
         max_body: 1_048_576,
-        https_only: false, // loopback addons may be plain http; normalize_base already vetted
+        https_only: true,
         ..Default::default()
     }
 }
@@ -505,7 +512,11 @@ pub fn match_score(title: &str, artist: &str, duration_secs: Option<u64>, candid
     }
     let (want_artists, got_artists) = (artist_names(artist), artist_names(&candidate.artist));
     let mut score = 100;
-    if !want_artists.is_empty() && !got_artists.is_empty() {
+    if !want_artists.is_empty() {
+        // A named target credit must be answered: shared artist, primary-artist echo, or reject.
+        if got_artists.is_empty() {
+            return None;
+        }
         if want_artists.iter().any(|w| got_artists.contains(w)) {
             score += 30;
         } else if primary_artist(artist) == primary_artist(&candidate.artist) {
@@ -541,7 +552,9 @@ mod tests {
     fn base_normalization_rules() {
         assert_eq!(normalize_base("https://addon.example").as_deref(), Some("https://addon.example/"));
         assert_eq!(normalize_base("https://addon.example/manifest.json").as_deref(), Some("https://addon.example/"));
-        assert_eq!(normalize_base("http://127.0.0.1:8787").as_deref(), Some("http://127.0.0.1:8787/"));
+        assert_eq!(normalize_base("http://127.0.0.1:8787"), None);
+        assert_eq!(normalize_base("https://127.0.0.1:8787"), None);
+        assert_eq!(normalize_base("https://localhost:8787"), None);
         assert_eq!(normalize_base("http://addon.example"), None);
         assert_eq!(normalize_base("https://user:pw@addon.example"), None);
         assert_eq!(normalize_base("ftp://addon.example"), None);
@@ -592,6 +605,7 @@ mod tests {
         // Shared credit required when both name artists.
         assert!(match_score("Song", "Singer feat. Guest", Some(213), &cand("Song", "Guest", 213)).is_some());
         assert!(match_score("Song", "Singer", Some(213), &cand("Song", "Stranger", 213)).is_none());
+        assert!(match_score("Song", "Singer", Some(213), &cand("Song", "", 213)).is_none());
         // Runtime far off rules out.
         assert!(match_score("Song", "Singer", Some(213), &cand("Song", "Singer", 300)).is_none());
         assert!(match_score("Song", "Singer", Some(213), &cand("Song", "Singer", 220)).is_some());
