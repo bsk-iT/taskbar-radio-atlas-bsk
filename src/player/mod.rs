@@ -19,8 +19,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_INVALIDATED;
-use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_LITE, MF_VERSION};
+use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 use crate::model::{self, Station};
@@ -62,6 +63,10 @@ pub struct Status {
     pub reconnecting: bool,
     /// The playing stream is being recorded to a file.
     pub recording: bool,
+    /// VOD playback position in seconds (0 for live radio).
+    pub position_secs: u64,
+    /// VOD track length when the queue slot knows it.
+    pub duration_secs: Option<u64>,
 }
 
 enum Command {
@@ -76,6 +81,10 @@ enum Command {
     VolumeBy(i8),
     ToggleMute,
     Output(String),
+    PlayTracks(Vec<crate::yt::Track>, usize),
+    AppendTracks(u64, Vec<crate::yt::Track>),
+    SeekSecs(u64),
+    TrackEnded(u64),
     SetReconnect(bool),
     SetRecording(bool),
     SleepSet(Option<Duration>),
@@ -126,6 +135,8 @@ struct Settings {
     output_epoch: AtomicU64,
     recording: AtomicBool,
     sleep: Mutex<Option<Sleep>>,
+    position_secs: AtomicU64,
+    seek_request: Mutex<Option<u64>>,
 }
 impl Settings {
     /// mpv's volume curve: cubic, so the slider feels even. The sleep fade multiplies on top,
@@ -199,6 +210,8 @@ impl Player {
             output_epoch: AtomicU64::new(0),
             recording: AtomicBool::new(false),
             sleep: Mutex::new(None),
+            position_secs: AtomicU64::new(0),
+            seek_request: Mutex::new(None),
         });
         let (tx, rx) = mpsc::channel();
         let published = Arc::new(Published { status: Mutex::new(Status::default()), notify: Box::new(notify) });
@@ -215,6 +228,7 @@ impl Player {
             attempts: 0,
             generation: 0,
             fallback_used: false,
+            durations: Vec::new(),
             sleep_gen: 0,
             sleep_ends: None,
             settings,
@@ -288,6 +302,14 @@ impl Player {
     pub fn set_sleep_timer(&self, duration: Option<Duration>) {
         self.send(Command::SleepSet(duration.filter(|d| !d.is_zero())));
     }
+    /// Play YouTube Music tracks (VOD queue slots) starting at `index`.
+    pub fn play_tracks(&self, tracks: Vec<crate::yt::Track>, index: usize) {
+        self.send(Command::PlayTracks(tracks, index));
+    }
+    /// Seek the playing VOD track (no-op for live radio).
+    pub fn seek_to(&self, secs: u64) {
+        self.send(Command::SeekSecs(secs));
+    }
     /// Stops playback and ends the controller thread.
     pub fn quit(&self) {
         self.shared.quit();
@@ -356,6 +378,7 @@ struct Engine {
     attempts: u32,
     generation: u64,
     fallback_used: bool,
+    durations: Vec<Option<u64>>,
     sleep_gen: u64,
     sleep_ends: Option<Instant>,
     settings: Arc<Settings>,
@@ -389,6 +412,7 @@ impl Engine {
             Command::Play(stations, index) => {
                 self.queue = stations;
                 self.position = index;
+                self.durations = vec![None; self.queue.len()];
                 self.reset_retry();
                 self.start();
             }
@@ -423,6 +447,46 @@ impl Engine {
             Command::Output(id) => {
                 *self.settings.output.lock().unwrap() = id;
                 self.settings.output_epoch.fetch_add(1, Relaxed);
+            }
+            Command::PlayTracks(tracks, index) => {
+                if !tracks.is_empty() {
+                    self.durations = tracks.iter().map(|t| t.duration_secs).collect();
+                    let seed = tracks[index.min(tracks.len() - 1)].video_id.clone();
+                    self.queue = tracks.iter().map(crate::yt::Track::to_station).collect();
+                    self.position = index.min(self.queue.len() - 1);
+                    self.reset_retry();
+                    self.start();
+                    self.spawn_next_fetch(seed);
+                }
+            }
+            Command::AppendTracks(gen, tracks) if gen == self.generation => {
+                for track in tracks {
+                    let station = track.to_station();
+                    if self.queue.len() >= 50 || self.queue.iter().any(|s| s.uuid == station.uuid) {
+                        continue;
+                    }
+                    self.queue.push(station);
+                    self.durations.push(track.duration_secs);
+                }
+            }
+            Command::SeekSecs(secs) => *self.settings.seek_request.lock().unwrap() = Some(secs),
+            Command::TrackEnded(id) if current(id, &self.session) => {
+                self.session = None;
+                self.loaded = false;
+                self.title.clear();
+                self.paused = false;
+                if self.position + 1 < self.queue.len() {
+                    self.position += 1;
+                    self.attempts = 0;
+                    self.generation += 1;
+                    self.failure = None;
+                    let last = self.position + 1 == self.queue.len();
+                    let seed = self.queue[self.position].url.clone();
+                    self.start();
+                    if last {
+                        self.spawn_next_fetch(seed);
+                    }
+                }
             }
             Command::SetReconnect(on) => self.reconnect = on,
             Command::SetRecording(on) => self.settings.recording.store(on, Relaxed),
@@ -461,7 +525,12 @@ impl Engine {
                     self.loaded = false;
                 }
             },
-            Command::SleepTick(..) | Command::SleepReached(..) | Command::Retry(..) | Command::Fallback(..) => {}
+            Command::SleepTick(..)
+            | Command::SleepReached(..)
+            | Command::Retry(..)
+            | Command::Fallback(..)
+            | Command::TrackEnded(..)
+            | Command::AppendTracks(..) => {}
             Command::Title(id, title) if current(id, &self.session) => self.title = title,
             Command::Loaded(id) if current(id, &self.session) => {
                 self.loaded = true;
@@ -564,6 +633,20 @@ impl Engine {
         self.sleep_ends = None;
     }
 
+    /// Autoplay source: fetch the radio queue after `video_id` and append unseen tracks.
+    fn spawn_next_fetch(&self, video_id: String) {
+        if !is_video_id(&video_id) {
+            return;
+        }
+        let gen = self.generation;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            if let Ok(tracks) = crate::yt::Client::new().next(&video_id) {
+                let _ = tx.send(Command::AppendTracks(gen, tracks));
+            }
+        });
+    }
+
     fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
         if let Some((_, control)) = &self.session {
@@ -579,6 +662,8 @@ impl Engine {
 
     fn start(&mut self) {
         self.halt();
+        self.settings.position_secs.store(0, Relaxed);
+        *self.settings.seek_request.lock().unwrap() = None;
         self.failure = None;
         self.paused = false;
         self.loaded = false;
@@ -627,6 +712,8 @@ impl Engine {
             }),
             reconnecting: self.reconnect && self.attempts > 0 && self.session.is_none(),
             recording: self.settings.recording.load(Relaxed),
+            position_secs: self.settings.position_secs.load(Relaxed),
+            duration_secs: if running { self.durations.get(self.position).copied().flatten() } else { None },
         }
     }
 }
@@ -636,8 +723,12 @@ fn run_session(id: u64, station: Station, control: Arc<Control>, events: Sender<
     // Releases the socket now, so the network thread ends even if it is blocked in a read.
     control.cancel.cancel();
     if !control.stopped() {
-        let detail = result.err().unwrap_or_else(|| "stream ended".into());
-        let _ = events.send(Command::Ended(id, detail));
+        if result.is_ok() && is_video_id(&station.url) {
+            let _ = events.send(Command::TrackEnded(id));
+        } else {
+            let detail = result.err().unwrap_or_else(|| "stream ended".into());
+            let _ = events.send(Command::Ended(id, detail));
+        }
     }
 }
 
@@ -664,6 +755,9 @@ impl Drop for Com {
 
 unsafe fn play_station(id: u64, station: &Station, control: &Control, events: &Sender<Command>) -> Result<(), String> {
     let _com = Com::init()?;
+    if is_video_id(&station.url) {
+        return play_vod(id, station, control, events);
+    }
     // Read per play, like the original reads state.json on each action.
     let allow_fake_ip = StateStore::new().and_then(|s| s.allow_fake_ip()).unwrap_or(false);
     let titles = events.clone();
@@ -739,6 +833,185 @@ unsafe fn play_station(id: u64, station: &Station, control: &Control, events: &S
         }
     }
     Ok(())
+}
+
+/// A queue slot url holding a bare YouTube video id (11 chars) instead of an http(s) stream.
+pub(crate) fn is_video_id(url: &str) -> bool {
+    url.len() == 11 && url.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// VOD session (F8 spike path): resolve the track, download it with the minting client's
+/// headers (MF's own HTTP opener is refused by googlevideo without them), then decode the
+/// finite temp file with IMFSourceReader. Shortcut: full download before first sample trades
+/// startup latency for simplicity; upgrade path is a custom IMFByteStream over `net`.
+/// Recording tee does not apply (bytes reach us post-decode as PCM).
+unsafe fn play_vod(id: u64, station: &Station, control: &Control, events: &Sender<Command>) -> Result<(), String> {
+    // A client can mint a URL the CDN then refuses (403 by client/IP): walk mint+download pairs.
+    let client = crate::yt::Client::new();
+    let mut errors = Vec::new();
+    for identity in &crate::yt::PLAYER_CLIENTS {
+        match download_stream_temp(&client, identity, &station.url, &station.uuid) {
+            Ok(path) => {
+                let result = play_vod_file(id, station, control, events, &path);
+                let _ = std::fs::remove_file(&path);
+                return result;
+            }
+            Err(e) => errors.push(format!("{}: {e}", identity.name)),
+        }
+    }
+    Err(errors.join(" · "))
+}
+
+fn download_stream_temp(
+    client: &crate::yt::Client,
+    identity: &crate::yt::PlayerClient,
+    video_id: &str,
+    stem: &str,
+) -> Result<std::path::PathBuf, String> {
+    let mut choice = client.resolve_stream_with(video_id, identity)?;
+    let mut reresolves = 0u32;
+    // googlevideo answers a bare full GET (even open-ended Range) with 403; bounded Range
+    // chunks are what its adaptive URLs are minted for. Download in 4 MiB ranges to a temp file.
+    use std::io::Write;
+    // googlevideo 403s long ranges on these URLs (CI sweeps: 512 KiB at offset 0 passes,
+    // at offset >0 only small ranges do); 64 KiB chunks are the proven-safe size.
+    const SMALL: u64 = 64 * 1024;
+    const CHUNK: u64 = 64 * 1024;
+    let path = std::env::temp_dir().join(format!("radio-vod-{}-{stem}.bin", std::process::id()));
+    let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    // First range stays small: an end past EOF earns a 403 from this CDN. Its Content-Range
+    // teaches the total size, and later ranges are clamped to it.
+    let mut offset = 0u64;
+    let mut total: Option<u64> = None;
+    loop {
+        let want = if total.is_none() { SMALL } else { CHUNK };
+        let end = (offset + want).min(total.unwrap_or(u64::MAX));
+        let mut headers = choice.media_headers.clone();
+        headers.push(("Range".to_owned(), format!("bytes={offset}-{}", end - 1)));
+        let opts = net::Options {
+            connect_timeout: Duration::from_secs(10),
+            timeout: Duration::from_secs(60),
+            max_body: CHUNK as usize,
+            https_only: true,
+            headers,
+            ..Default::default()
+        };
+        // The CDN 403s after ~1 MiB of sequential ranges on one signed URL (session/burst
+        // limit): back off and retry the same chunk; the caller re-resolves on lasting failure.
+        let mut retries = 0u32;
+        let response = 'retry: loop {
+            let response = net::get(&choice.url, &opts).map_err(|e| e.to_string())?;
+            if matches!(response.status, 200 | 206) || !matches!(response.status, 403 | 429) {
+                break response;
+            }
+            retries += 1;
+            if retries > 4 {
+                // Signed URLs hit a byte/session ceiling mid-file: mint a fresh one and resume.
+                if reresolves >= 6 {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("HTTP {}", response.status));
+                }
+                reresolves += 1;
+                choice = client.resolve_stream_with(video_id, identity)?;
+                retries = 0;
+                continue 'retry;
+            }
+            thread::sleep(Duration::from_millis(200 << (retries - 1)));
+        };
+        if !matches!(response.status, 200 | 206) {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("HTTP {}", response.status));
+        }
+        if total.is_none() {
+            total = response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-range"))
+                .and_then(|(_, value)| value.rsplit('/').next())
+                .and_then(|n| n.trim().parse::<u64>().ok());
+        }
+        let done = response.status == 200 || total.is_some_and(|t| offset + response.body.len() as u64 >= t);
+        file.write_all(&response.body).map_err(|e| e.to_string())?;
+        offset += response.body.len() as u64;
+        if done || offset > 256 * 1024 * 1024 {
+            break;
+        }
+    }
+    Ok(path)
+}
+
+unsafe fn play_vod_file(
+    id: u64,
+    station: &Station,
+    control: &Control,
+    events: &Sender<Command>,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    let path_text = path.to_string_lossy();
+    let wide = HSTRING::from(path_text.as_ref());
+    let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).map_err(hr)?;
+    let native = reader.GetNativeMediaType(0, 0).map_err(hr)?;
+    let rate = native.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).map_err(hr)?;
+    let channels = native.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).map_err(hr)?;
+    let out = MFCreateMediaType().map_err(hr)?;
+    out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(hr)?;
+    out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float).map_err(hr)?;
+    out.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate).map_err(hr)?;
+    out.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels).map_err(hr)?;
+    out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32).map_err(hr)?;
+    reader.SetCurrentMediaType(0, None, &out).map_err(hr)?;
+    let format = Format { rate, channels, bits: 16, float: false };
+    let mut speaker = Speaker { control, output: None, epoch: 0, checked: Instant::now() };
+    let mut loaded = false;
+    while !control.stopped() {
+        if let Some(secs) = control.settings.seek_request.lock().unwrap().take() {
+            let position = windows::core::PROPVARIANT::from((secs * 10_000_000) as i64);
+            let format = windows::core::GUID::default();
+            reader.SetCurrentPosition(&format, &position).map_err(hr)?;
+            // Drain the sample still stamped before the seek point (F8 spike finding).
+            let _ = read_vod_sample(&reader)?;
+            continue;
+        }
+        let Some((ts, float_pcm)) = read_vod_sample(&reader)? else { break };
+        let mut pcm16 = Vec::with_capacity(float_pcm.len() / 2);
+        for chunk in float_pcm.as_chunks::<4>().0 {
+            let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).clamp(-1.0, 1.0);
+            pcm16.extend_from_slice(&((f * 32767.0) as i16).to_le_bytes());
+        }
+        speaker.write(&pcm16, format)?;
+        control.settings.position_secs.store((ts / 10_000_000).max(0) as u64, Relaxed);
+        if !loaded {
+            loaded = true;
+            let _ = events.send(Command::Title(id, station.name.clone()));
+            let _ = events.send(Command::Loaded(id));
+        }
+    }
+    Ok(())
+}
+
+/// One decoded float-PCM sample from the SourceReader; `None` at end of stream.
+unsafe fn read_vod_sample(reader: &IMFSourceReader) -> Result<Option<(i64, Vec<u8>)>, String> {
+    loop {
+        let mut flags = 0u32;
+        let mut ts: i64 = 0;
+        let mut sample: Option<IMFSample> = None;
+        reader.ReadSample(0, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).map_err(hr)?;
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            return Ok(None);
+        }
+        let Some(sample) = sample else { continue };
+        let buffer = sample.ConvertToContiguousBuffer().map_err(hr)?;
+        let mut data = std::ptr::null_mut();
+        let mut len = 0u32;
+        buffer.Lock(&mut data, None, Some(&mut len)).map_err(hr)?;
+        let bytes = if data.is_null() || len == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(data, len as usize).to_vec()
+        };
+        let _ = buffer.Unlock();
+        return Ok(Some((ts, bytes)));
+    }
 }
 
 /// Feeds decoded PCM to WASAPI and applies pause, volume and output changes as they happen.
@@ -826,6 +1099,7 @@ mod tests {
             attempts: 0,
             generation: 0,
             fallback_used: false,
+            durations: Vec::new(),
             sleep_gen: 0,
             sleep_ends: None,
             settings: Arc::new(Settings {
@@ -835,6 +1109,8 @@ mod tests {
                 output_epoch: AtomicU64::new(0),
                 recording: AtomicBool::new(false),
                 sleep: Mutex::new(None),
+                position_secs: AtomicU64::new(0),
+                seek_request: Mutex::new(None),
             }),
             tx,
         }
@@ -970,6 +1246,48 @@ mod tests {
         let id = e.session.as_ref().unwrap().0;
         e.handle(Command::Ended(id, "drop".into()));
         assert_eq!(e.status().error, UNPLAYABLE);
+        e.handle(Command::Quit);
+    }
+
+    fn track(id: &str, title: &str, secs: u64) -> crate::yt::Track {
+        crate::yt::Track {
+            video_id: id.to_owned(),
+            title: title.to_owned(),
+            artist: "Artist".into(),
+            duration_secs: Some(secs),
+            thumb: String::new(),
+        }
+    }
+
+    #[test]
+    fn vod_slot_detection_and_queue() {
+        assert!(is_video_id("dQw4w9WgXcQ"));
+        assert!(!is_video_id("https://example.com/stream"));
+        assert!(!is_video_id("short"));
+        assert!(!is_video_id(""));
+        let mut e = engine();
+        e.handle(Command::PlayTracks(vec![track("AAAAAAAAAAA", "One", 61), track("BBBBBBBBBBB", "Two", 62)], 0));
+        let s = e.status();
+        assert_eq!(s.count, 2);
+        assert_eq!(s.station.unwrap().url, "AAAAAAAAAAA");
+        assert_eq!(s.duration_secs, Some(61));
+        assert!(e.session.is_some());
+        // Natural end advances to the next track; append dedupes by video id.
+        let id = e.session.as_ref().unwrap().0;
+        e.handle(Command::TrackEnded(id));
+        assert_eq!(e.status().station.unwrap().url, "BBBBBBBBBBB");
+        assert_eq!(e.status().duration_secs, Some(62));
+        e.handle(Command::AppendTracks(
+            e.generation,
+            vec![track("BBBBBBBBBBB", "Two", 62), track("CCCCCCCCCCC", "Three", 63)],
+        ));
+        // A fetch started for an older queue position must not append into the current one.
+        e.handle(Command::AppendTracks(999, vec![track("DDDDDDDDDDD", "Stale", 10)]));
+        assert_eq!(e.status().count, 3);
+        assert_eq!(e.status().count, 3);
+        // Stale TrackEnded (old session) is ignored.
+        e.handle(Command::TrackEnded(id));
+        assert_eq!(e.status().station.unwrap().url, "BBBBBBBBBBB");
         e.handle(Command::Quit);
     }
 
