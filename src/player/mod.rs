@@ -529,7 +529,8 @@ impl Engine {
             | Command::SleepReached(..)
             | Command::Retry(..)
             | Command::Fallback(..)
-            |             Command::TrackEnded(..) | Command::AppendTracks(..) => {}
+            | Command::TrackEnded(..)
+            | Command::AppendTracks(..) => {}
             Command::Title(id, title) if current(id, &self.session) => self.title = title,
             Command::Loaded(id) if current(id, &self.session) => {
                 self.loaded = true;
@@ -1276,7 +1277,10 @@ mod tests {
         e.handle(Command::TrackEnded(id));
         assert_eq!(e.status().station.unwrap().url, "BBBBBBBBBBB");
         assert_eq!(e.status().duration_secs, Some(62));
-        e.handle(Command::AppendTracks(e.generation, vec![track("BBBBBBBBBBB", "Two", 62), track("CCCCCCCCCCC", "Three", 63)]));
+        e.handle(Command::AppendTracks(
+            e.generation,
+            vec![track("BBBBBBBBBBB", "Two", 62), track("CCCCCCCCCCC", "Three", 63)],
+        ));
         // A fetch started for an older queue position must not append into the current one.
         e.handle(Command::AppendTracks(999, vec![track("DDDDDDDDDDD", "Stale", 10)]));
         assert_eq!(e.status().count, 3);
