@@ -910,6 +910,7 @@ mod tests {
             recording: false,
             listenbrainz_token: String::new(),
             update_checked: String::new(),
+            addons: Vec::new(),
         });
         atlas.show_saved(Mode::Favorites);
         atlas.set_selection(Some(2), false);

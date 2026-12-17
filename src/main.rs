@@ -11,7 +11,7 @@ mod window;
 use std::io::Write;
 use std::process::ExitCode;
 
-use taskbar_radio_atlas_bsk::{api::Client, model, paths, scrobble, state::StateStore};
+use taskbar_radio_atlas_bsk::{addons, api::Client, model, paths, scrobble, state::StateStore};
 
 const USAGE: &str = "usage:
   taskbar-radio-atlas-bsk              open the panel (starting in the taskbar if needed)
@@ -29,6 +29,7 @@ const USAGE: &str = "usage:
   taskbar-radio-atlas-bsk --export <path>     favorites as M3U
   taskbar-radio-atlas-bsk --import <path>     merge M3U/JSON favorites
   taskbar-radio-atlas-bsk --listenbrainz <token|--off>
+  taskbar-radio-atlas-bsk --addons [add <url>|remove <url>]
   taskbar-radio-atlas-bsk --state
   taskbar-radio-atlas-bsk --bench";
 
@@ -53,7 +54,7 @@ fn run(args: &[&str]) -> Result<(), String> {
     if args == ["--state"] {
         let state = StateStore::new().and_then(|store| store.load()).map_err(|e| e.to_string())?;
         println!(
-            "favorites: {}\nrecent: {}\nvolume: {}\noutput: {}\nallowFakeIp: {}\nreconnect: {}\nrecording: {}\nlistenbrainz: {}\nupdateChecked: {}",
+            "favorites: {}\nrecent: {}\nvolume: {}\noutput: {}\nallowFakeIp: {}\nreconnect: {}\nrecording: {}\nlistenbrainz: {}\nupdateChecked: {}\naddons: {}",
             state.favorites.len(),
             state.recent.len(),
             state.volume,
@@ -62,7 +63,8 @@ fn run(args: &[&str]) -> Result<(), String> {
             state.reconnect,
             state.recording,
             if state.listenbrainz_token.is_empty() { "off" } else { "on" },
-            if state.update_checked.is_empty() { "(never)" } else { &state.update_checked }
+            if state.update_checked.is_empty() { "(never)" } else { &state.update_checked },
+            state.addons.len()
         );
         return Ok(());
     }
@@ -90,6 +92,28 @@ fn run(args: &[&str]) -> Result<(), String> {
             Some(station) => client.more_like(&station),
             None => Err("Estação não encontrada".into()),
         }),
+        ["--addons"] => {
+            let state = StateStore::new().and_then(|s| s.load()).map_err(|e| e.to_string())?;
+            for entry in &state.addons {
+                println!("{}\t{}", entry.name, entry.url);
+            }
+            eprintln!("{} addons", state.addons.len());
+            return Ok(());
+        }
+        ["--addons", "add", url] => {
+            let store = StateStore::new().map_err(|e| e.to_string())?;
+            let client = addons::Client::new(url).ok_or_else(|| "URL de addon inválida".to_string())?;
+            let manifest = client.manifest()?;
+            let name = manifest.name.clone();
+            store.add_addon(client.base(), &name).map_err(|e| e.to_string())?;
+            println!("addon registrado: {name} ({})", client.base());
+            return Ok(());
+        }
+        ["--addons", "remove", url] => {
+            StateStore::new().map_err(|e| e.to_string())?.remove_addon(url).map_err(|e| e.to_string())?;
+            println!("addon removido: {url}");
+            return Ok(());
+        }
         ["--vote", uuid] => {
             client.vote(uuid);
             println!("voto registrado para {uuid}");

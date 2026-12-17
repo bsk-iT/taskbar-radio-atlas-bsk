@@ -67,6 +67,8 @@ pub struct Status {
     pub position_secs: u64,
     /// VOD track length when the queue slot knows it.
     pub duration_secs: Option<u64>,
+    /// Media source label for the badge ("FLAC 24/96 via Demo", "YouTube Music"), empty = none.
+    pub source_label: String,
 }
 
 enum Command {
@@ -81,6 +83,7 @@ enum Command {
     VolumeBy(i8),
     ToggleMute,
     Output(String),
+    SetAddons(Vec<crate::state::AddonEntry>),
     PlayTracks(Vec<crate::yt::Track>, usize),
     AppendTracks(u64, Vec<crate::yt::Track>),
     SeekSecs(u64),
@@ -137,6 +140,9 @@ struct Settings {
     sleep: Mutex<Option<Sleep>>,
     position_secs: AtomicU64,
     seek_request: Mutex<Option<u64>>,
+    addons: Mutex<Vec<crate::state::AddonEntry>>,
+    source_label: Mutex<String>,
+    duration_hint: AtomicU64,
 }
 impl Settings {
     /// mpv's volume curve: cubic, so the slider feels even. The sleep fade multiplies on top,
@@ -212,6 +218,9 @@ impl Player {
             sleep: Mutex::new(None),
             position_secs: AtomicU64::new(0),
             seek_request: Mutex::new(None),
+            addons: Mutex::new(Vec::new()),
+            source_label: Mutex::new(String::new()),
+            duration_hint: AtomicU64::new(0),
         });
         let (tx, rx) = mpsc::channel();
         let published = Arc::new(Published { status: Mutex::new(Status::default()), notify: Box::new(notify) });
@@ -309,6 +318,10 @@ impl Player {
     /// Seek the playing VOD track (no-op for live radio).
     pub fn seek_to(&self, secs: u64) {
         self.send(Command::SeekSecs(secs));
+    }
+    /// Lossless add-on services consulted before YouTube for VOD tracks (lookup order).
+    pub fn set_addons(&self, addons: Vec<crate::state::AddonEntry>) {
+        self.send(Command::SetAddons(addons));
     }
     /// Stops playback and ends the controller thread.
     pub fn quit(&self) {
@@ -488,6 +501,7 @@ impl Engine {
                     }
                 }
             }
+            Command::SetAddons(addons) => *self.settings.addons.lock().unwrap() = addons,
             Command::SetReconnect(on) => self.reconnect = on,
             Command::SetRecording(on) => self.settings.recording.store(on, Relaxed),
             Command::SleepSet(duration) => self.apply_sleep(duration),
@@ -664,6 +678,8 @@ impl Engine {
         self.halt();
         self.settings.position_secs.store(0, Relaxed);
         *self.settings.seek_request.lock().unwrap() = None;
+        self.settings.duration_hint.store(self.durations.get(self.position).copied().flatten().unwrap_or(0), Relaxed);
+        self.settings.source_label.lock().unwrap().clear();
         self.failure = None;
         self.paused = false;
         self.loaded = false;
@@ -714,6 +730,7 @@ impl Engine {
             recording: self.settings.recording.load(Relaxed),
             position_secs: self.settings.position_secs.load(Relaxed),
             duration_secs: if running { self.durations.get(self.position).copied().flatten() } else { None },
+            source_label: self.settings.source_label.lock().unwrap().clone(),
         }
     }
 }
@@ -845,15 +862,62 @@ pub fn is_video_id(url: &str) -> bool {
 /// finite temp file with IMFSourceReader. Shortcut: full download before first sample trades
 /// startup latency for simplicity; upgrade path is a custom IMFByteStream over `net`.
 /// Recording tee does not apply (bytes reach us post-decode as PCM).
+/// Try the configured lossless add-ons (in order) for this track; the first strict match whose
+/// stream downloads wins. Lossy addon copies are ignored — the YouTube path below is the
+/// known-good fallback. Returns the temp file path and sets the source badge.
+fn try_addon_download(station: &Station, control: &Control) -> Option<std::path::PathBuf> {
+    let addons = control.settings.addons.lock().unwrap().clone();
+    let duration = {
+        let d = control.settings.duration_hint.load(Relaxed);
+        (d > 0).then_some(d)
+    };
+    for entry in &addons {
+        let Some(client) = crate::addons::Client::new(&entry.url) else { continue };
+        let Ok(manifest) = client.manifest() else { continue };
+        if !manifest.allow_downloads {
+            continue;
+        }
+        for query in crate::addons::queries(&station.name, &station.tags) {
+            let Ok(rows) = client.search(&query, &manifest) else { continue };
+            let Some(best) = crate::addons::best_match(&station.name, &station.tags, duration, &rows) else { continue };
+            let Ok(stream) = client.stream(&best.id, &manifest) else { continue };
+            if !stream.is_lossless() {
+                continue;
+            }
+            let base = entry.url.clone();
+            let manifest2 = manifest.clone();
+            let track_id = best.id.clone();
+            let stem = format!("addon-{}", station.uuid);
+            let outcome = download_url_temp(&stream.url, &[], &stem, stream.extension(), move || {
+                let fresh = crate::addons::Client::new(&base).ok_or_else(|| "addon inválido".to_string())?;
+                Ok(fresh.stream(&track_id, &manifest2)?.url)
+            });
+            if let Ok(path) = outcome {
+                *control.settings.source_label.lock().unwrap() =
+                    format!("{} via {}", stream.quality_label(), manifest.name);
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// VOD session: add-on lossless first, then the YouTube client walk; decode via SourceReader.
 unsafe fn play_vod(id: u64, station: &Station, control: &Control, events: &Sender<Command>) -> Result<(), String> {
+    if let Some(path) = try_addon_download(station, control) {
+        let result = play_vod_file(id, station, control, events, &path);
+        let _ = std::fs::remove_file(path);
+        return result;
+    }
     // A client can mint a URL the CDN then refuses (403 by client/IP): walk mint+download pairs.
     let client = crate::yt::Client::new();
     let mut errors = Vec::new();
     for identity in &crate::yt::PLAYER_CLIENTS {
         match download_stream_temp(&client, identity, &station.url, &station.uuid) {
             Ok(path) => {
+                *control.settings.source_label.lock().unwrap() = "YouTube Music".to_owned();
                 let result = play_vod_file(id, station, control, events, &path);
-                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(path);
                 return result;
             }
             Err(e) => errors.push(format!("{}: {e}", identity.name)),
@@ -869,6 +933,49 @@ fn download_stream_temp(
     stem: &str,
 ) -> Result<std::path::PathBuf, String> {
     let mut choice = client.resolve_stream_with(video_id, identity)?;
+    let path = temp_path(stem, yt_temp_ext(&choice.mime));
+    download_ranges(&mut choice.url, &choice.media_headers, &path, &mut || {
+        Ok(client.resolve_stream_with(video_id, identity)?.url)
+    })?;
+    Ok(path)
+}
+
+fn temp_path(stem: &str, ext: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("radio-vod-{}-{stem}.{ext}", std::process::id()))
+}
+
+fn yt_temp_ext(mime: &str) -> &'static str {
+    if mime.contains("webm") {
+        "webm"
+    } else if mime.contains("mp4") {
+        "m4a"
+    } else {
+        "bin"
+    }
+}
+
+fn download_url_temp(
+    url: &str,
+    headers: &[(String, String)],
+    stem: &str,
+    ext: &str,
+    reresolve: impl FnMut() -> Result<String, String>,
+) -> Result<std::path::PathBuf, String> {
+    let path = temp_path(stem, ext);
+    let mut owned = url.to_owned();
+    let mut reresolve = reresolve;
+    download_ranges(&mut owned, headers, &path, &mut reresolve)?;
+    Ok(path)
+}
+
+/// Bounded-range download shared by YouTube and add-on streams; `reresolve` mints a fresh URL
+/// on a persistent 403 and the download resumes at the same offset.
+fn download_ranges(
+    url: &mut String,
+    base_headers: &[(String, String)],
+    path: &std::path::Path,
+    reresolve: &mut dyn FnMut() -> Result<String, String>,
+) -> Result<(), String> {
     let mut reresolves = 0u32;
     // googlevideo answers a bare full GET (even open-ended Range) with 403; bounded Range
     // chunks are what its adaptive URLs are minted for. Download in 4 MiB ranges to a temp file.
@@ -877,8 +984,7 @@ fn download_stream_temp(
     // at offset >0 only small ranges do); 64 KiB chunks are the proven-safe size.
     const SMALL: u64 = 64 * 1024;
     const CHUNK: u64 = 64 * 1024;
-    let path = std::env::temp_dir().join(format!("radio-vod-{}-{stem}.bin", std::process::id()));
-    let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     // First range stays small: an end past EOF earns a 403 from this CDN. Its Content-Range
     // teaches the total size, and later ranges are clamped to it.
     let mut offset = 0u64;
@@ -886,7 +992,7 @@ fn download_stream_temp(
     loop {
         let want = if total.is_none() { SMALL } else { CHUNK };
         let end = (offset + want).min(total.unwrap_or(u64::MAX));
-        let mut headers = choice.media_headers.clone();
+        let mut headers = base_headers.to_vec();
         headers.push(("Range".to_owned(), format!("bytes={offset}-{}", end - 1)));
         let opts = net::Options {
             connect_timeout: Duration::from_secs(10),
@@ -900,7 +1006,7 @@ fn download_stream_temp(
         // limit): back off and retry the same chunk; the caller re-resolves on lasting failure.
         let mut retries = 0u32;
         let response = 'retry: loop {
-            let response = net::get(&choice.url, &opts).map_err(|e| e.to_string())?;
+            let response = net::get(url.as_str(), &opts).map_err(|e| e.to_string())?;
             if matches!(response.status, 200 | 206) || !matches!(response.status, 403 | 429) {
                 break response;
             }
@@ -908,18 +1014,18 @@ fn download_stream_temp(
             if retries > 4 {
                 // Signed URLs hit a byte/session ceiling mid-file: mint a fresh one and resume.
                 if reresolves >= 6 {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(path);
                     return Err(format!("HTTP {}", response.status));
                 }
                 reresolves += 1;
-                choice = client.resolve_stream_with(video_id, identity)?;
+                *url = reresolve()?;
                 retries = 0;
                 continue 'retry;
             }
             thread::sleep(Duration::from_millis(200 << (retries - 1)));
         };
         if !matches!(response.status, 200 | 206) {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path);
             return Err(format!("HTTP {}", response.status));
         }
         if total.is_none() {
@@ -931,13 +1037,16 @@ fn download_stream_temp(
                 .and_then(|n| n.trim().parse::<u64>().ok());
         }
         let done = response.status == 200 || total.is_some_and(|t| offset + response.body.len() as u64 >= t);
+        if response.status == 200 && offset > 0 {
+            break; // server ignored Range and resent the whole body; already complete on disk
+        }
         file.write_all(&response.body).map_err(|e| e.to_string())?;
         offset += response.body.len() as u64;
         if done || offset > 256 * 1024 * 1024 {
             break;
         }
     }
-    Ok(path)
+    Ok(())
 }
 
 unsafe fn play_vod_file(
@@ -1111,6 +1220,9 @@ mod tests {
                 sleep: Mutex::new(None),
                 position_secs: AtomicU64::new(0),
                 seek_request: Mutex::new(None),
+                addons: Mutex::new(Vec::new()),
+                source_label: Mutex::new(String::new()),
+                duration_hint: AtomicU64::new(0),
             }),
             tx,
         }
