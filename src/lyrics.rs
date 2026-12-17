@@ -249,7 +249,7 @@ fn from_lrclib(title: &str, artist: &str, duration_secs: Option<u64>) -> Option<
     let rows = get_json(&format!(
         "https://lrclib.net/api/search?{}",
         query(&[("track_name", title), ("artist_name", artist)])
-    )?
+    ))?
     .as_array()?
     .clone();
     let best = rows
