@@ -1212,7 +1212,7 @@ impl App {
         if self.atlas.mode() == Mode::Lyrics {
             // VOD knows the position; live radio only knows time since the ICY title changed.
             let position_ms = if status.duration_secs.is_some() {
-                (status.position_secs * 1_000).max(0)
+                status.position_secs * 1_000
             } else {
                 self.last_track.as_ref().map_or(0, |t| t.since.elapsed().as_millis() as u64)
             };
