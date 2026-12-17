@@ -49,10 +49,7 @@ impl EqPreset {
         match self {
             Self::Flat => Vec::new(),
             Self::Bass => vec![Biquad::lowshelf(120.0, 6.0, 0.707, rate)],
-            Self::Vocal => vec![
-                Biquad::peaking(2_500.0, 4.0, 1.0, rate),
-                Biquad::peaking(5_000.0, 2.0, 1.0, rate),
-            ],
+            Self::Vocal => vec![Biquad::peaking(2_500.0, 4.0, 1.0, rate), Biquad::peaking(5_000.0, 2.0, 1.0, rate)],
         }
     }
 }
@@ -155,12 +152,7 @@ impl EqChain {
         }
         let channels = format.channels.max(1) as usize;
         if format.float {
-            let mut samples: Vec<f32> = pcm
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect();
+            let mut samples: Vec<f32> = pcm.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
             if self.channels != channels {
                 let preset = self.preset;
                 *self = Self::new(preset, format.rate, channels);
@@ -172,12 +164,8 @@ impl EqChain {
             }
             out
         } else {
-            let mut samples: Vec<f32> = pcm
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| i16::from_le_bytes(*b) as f32 / 32768.0)
-                .collect();
+            let mut samples: Vec<f32> =
+                pcm.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f32 / 32768.0).collect();
             if self.channels != channels {
                 let preset = self.preset;
                 *self = Self::new(preset, format.rate, channels);

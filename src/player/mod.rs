@@ -829,7 +829,8 @@ unsafe fn play_station(id: u64, station: &Station, control: &Control, events: &S
         .map_err(|e| e.to_string())?;
     let mut demux = Demuxer::new(ChannelReader::new(rx), title).map_err(|e| e.to_string())?;
     let mut decoder: Option<Decoder> = None;
-    let mut speaker = Speaker { control, output: None, epoch: 0, checked: Instant::now(), eq: eq::EqChain::flat(), eq_id: 0 };
+    let mut speaker =
+        Speaker { control, output: None, epoch: 0, checked: Instant::now(), eq: eq::EqChain::flat(), eq_id: 0 };
     let mut loaded = false;
     while !control.stopped() {
         match demux.unit().map_err(|e| e.to_string())? {
@@ -1079,7 +1080,8 @@ unsafe fn play_vod_file(
     out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32).map_err(hr)?;
     reader.SetCurrentMediaType(0, None, &out).map_err(hr)?;
     let format = Format { rate, channels, bits: 16, float: false };
-    let mut speaker = Speaker { control, output: None, epoch: 0, checked: Instant::now(), eq: eq::EqChain::flat(), eq_id: 0 };
+    let mut speaker =
+        Speaker { control, output: None, epoch: 0, checked: Instant::now(), eq: eq::EqChain::flat(), eq_id: 0 };
     let mut loaded = false;
     while !control.stopped() {
         if let Some(secs) = control.settings.seek_request.lock().unwrap().take() {

@@ -122,7 +122,8 @@ fn run(args: &[&str]) -> Result<(), String> {
             return Ok(());
         }
         ["--eq", name] => {
-            let preset = EqPreset::from_name(name).ok_or_else(|| "preset inválido: use flat, bass ou vocal".to_string())?;
+            let preset =
+                EqPreset::from_name(name).ok_or_else(|| "preset inválido: use flat, bass ou vocal".to_string())?;
             StateStore::new().map_err(|e| e.to_string())?.set_eq(preset.name()).map_err(|e| e.to_string())?;
             println!("eq: {}", preset.name());
             return Ok(());
