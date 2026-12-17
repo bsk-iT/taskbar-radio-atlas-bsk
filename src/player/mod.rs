@@ -19,8 +19,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_INVALIDATED;
 use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_INVALIDATED;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
