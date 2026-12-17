@@ -82,7 +82,7 @@ fn run() -> Result<(), String> {
     const SMALL: u64 = 64 * 1024;
     const CHUNK: u64 = 64 * 1024;
     let path = std::env::temp_dir().join(format!("spike-vod-url-{}.bin", std::process::id()));
-    {
+    'download: {
         use std::io::Write;
         let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
         let mut offset = 0u64;
@@ -110,6 +110,12 @@ fn run() -> Result<(), String> {
                 retries += 1;
                 println!("RESULT chunk_retry={retries} status={} offset={offset}", response.status);
                 if retries > 4 {
+                    // Datacenter IPs hit a per-file byte ceiling (~900 KiB here): a fresh URL
+                    // at the same offset still 403s. The prefix is enough to prove decode+seek.
+                    if offset >= 256 * 1024 {
+                        println!("RESULT download_capped_at={offset} (CDN ceiling)");
+                        break 'download;
+                    }
                     if reresolves >= 6 {
                         return Err(format!("HTTP {}", response.status));
                     }
