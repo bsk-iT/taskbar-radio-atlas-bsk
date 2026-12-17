@@ -356,7 +356,7 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
 
     let store = StateStore::new().ok();
     let saved = store.as_ref().map(|s| s.load());
-    let (volume, output, allow_fake_ip, reconnect, recording, addons) = match &saved {
+    let (volume, output, allow_fake_ip, reconnect, recording, addons, eq_preset) = match &saved {
         Some(Ok(state)) => (
             state.volume,
             state.output.clone(),
@@ -364,8 +364,9 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
             state.reconnect,
             state.recording,
             state.addons.clone(),
+            state.eq_preset.clone(),
         ),
-        _ => (70, String::new(), false, false, false, Vec::new()),
+        _ => (70, String::new(), false, false, false, Vec::new(), "flat".to_owned()),
     };
     let raw = hwnd.0 as isize;
     let player = Player::new(volume, &output, move || {
@@ -374,6 +375,9 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
     player.set_reconnect(reconnect);
     player.set_recording(recording);
     player.set_addons(addons);
+    player.set_eq_preset(
+        taskbar_radio_atlas_bsk::player::eq::EqPreset::from_name(&eq_preset).map(|p| p.id()).unwrap_or(0),
+    );
     let buttons = player.clone();
     let controls = MediaControls::new(hwnd, move |button| match button {
         Button::Play => buttons.resume(),
@@ -585,6 +589,11 @@ pub fn apply_player_flags() {
         app.player.set_reconnect(reconnect);
         app.player.set_recording(recording);
     });
+}
+
+/// Apply an EQ preset change from the widget menu to the running player.
+pub fn apply_eq_preset(preset: u8) {
+    with_app(|app| app.player.set_eq_preset(preset));
 }
 
 /// Seconds left on the sleep timer, when one is running.

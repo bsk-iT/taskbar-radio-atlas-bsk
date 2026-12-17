@@ -74,6 +74,8 @@ pub struct State {
     pub addons: Vec<AddonEntry>,
     /// Play history with timestamps for the local mixes (latest 1 000 plays).
     pub history: Vec<crate::model::PlayEntry>,
+    /// EQ preset name ("flat" | "bass" | "vocal").
+    pub eq_preset: String,
 }
 
 pub struct StateStore {
@@ -247,6 +249,16 @@ impl StateStore {
         })
     }
 
+    pub fn set_eq(&self, preset: &str) -> Result<State, StateError> {
+        if crate::player::eq::EqPreset::from_name(preset).is_none() {
+            return Err(StateError::InvalidInput("invalid EQ preset"));
+        }
+        self.update(|data| {
+            data.insert("eq".into(), json!(preset));
+            Ok(())
+        })
+    }
+
     pub fn set_output(&self, output: &str) -> Result<State, StateError> {
         if !valid_output(output) {
             return Err(StateError::InvalidInput("invalid audio output"));
@@ -383,6 +395,16 @@ impl StateStore {
             update_checked,
             addons,
             history: decode_history(&self.path, data.get("history"))?,
+            eq_preset: {
+                let name = text("eq")?;
+                if name.is_empty() {
+                    "flat".to_owned()
+                } else if crate::player::eq::EqPreset::from_name(&name).is_some() {
+                    name
+                } else {
+                    return Err(self.invalid());
+                }
+            },
         })
     }
 
@@ -646,6 +668,16 @@ mod tests {
         fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"reconnect":"yes"}"#).unwrap();
         assert!(matches!(f.store.load(), Err(StateError::InvalidState { .. })));
         fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"updateChecked":"ontem"}"#).unwrap();
+        assert!(matches!(f.store.load(), Err(StateError::InvalidState { .. })));
+    }
+
+    #[test]
+    fn eq_preset_roundtrip_and_validation() {
+        let f = Fixture::new();
+        assert_eq!(f.store.load().unwrap().eq_preset, "flat");
+        assert_eq!(f.store.set_eq("bass").unwrap().eq_preset, "bass");
+        assert!(matches!(f.store.set_eq("loud"), Err(StateError::InvalidInput(_))));
+        fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"eq":"loud"}"#).unwrap();
         assert!(matches!(f.store.load(), Err(StateError::InvalidState { .. })));
     }
 

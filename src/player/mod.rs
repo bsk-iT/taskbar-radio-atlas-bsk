@@ -6,6 +6,7 @@
 //! stream recording; with all three off the behaviour above is unchanged.
 
 mod decode;
+pub mod eq;
 mod output;
 pub(crate) mod record;
 pub mod stream;
@@ -83,6 +84,7 @@ enum Command {
     VolumeBy(i8),
     ToggleMute,
     Output(String),
+    SetEq(u8),
     SetAddons(Vec<crate::state::AddonEntry>),
     PlayTracks(Vec<crate::yt::Track>, usize),
     AppendTracks(u64, Vec<crate::yt::Track>),
@@ -143,6 +145,7 @@ struct Settings {
     addons: Mutex<Vec<crate::state::AddonEntry>>,
     source_label: Mutex<String>,
     duration_hint: AtomicU64,
+    eq_preset: AtomicU8,
 }
 impl Settings {
     /// mpv's volume curve: cubic, so the slider feels even. The sleep fade multiplies on top,
@@ -221,6 +224,7 @@ impl Player {
             addons: Mutex::new(Vec::new()),
             source_label: Mutex::new(String::new()),
             duration_hint: AtomicU64::new(0),
+            eq_preset: AtomicU8::new(0),
         });
         let (tx, rx) = mpsc::channel();
         let published = Arc::new(Published { status: Mutex::new(Status::default()), notify: Box::new(notify) });
@@ -322,6 +326,10 @@ impl Player {
     /// Lossless add-on services consulted before YouTube for VOD tracks (lookup order).
     pub fn set_addons(&self, addons: Vec<crate::state::AddonEntry>) {
         self.send(Command::SetAddons(addons));
+    }
+    /// EQ preset by id (0 flat, 1 bass, 2 vocal); applied live to the running stream.
+    pub fn set_eq_preset(&self, preset: u8) {
+        self.send(Command::SetEq(preset.min(2)));
     }
     /// Stops playback and ends the controller thread.
     pub fn quit(&self) {
@@ -502,6 +510,7 @@ impl Engine {
                 }
             }
             Command::SetAddons(addons) => *self.settings.addons.lock().unwrap() = addons,
+            Command::SetEq(preset) => self.settings.eq_preset.store(preset.min(2), Relaxed),
             Command::SetReconnect(on) => self.reconnect = on,
             Command::SetRecording(on) => self.settings.recording.store(on, Relaxed),
             Command::SleepSet(duration) => self.apply_sleep(duration),
@@ -820,7 +829,7 @@ unsafe fn play_station(id: u64, station: &Station, control: &Control, events: &S
         .map_err(|e| e.to_string())?;
     let mut demux = Demuxer::new(ChannelReader::new(rx), title).map_err(|e| e.to_string())?;
     let mut decoder: Option<Decoder> = None;
-    let mut speaker = Speaker { control, output: None, epoch: 0, checked: Instant::now() };
+    let mut speaker = Speaker { control, output: None, epoch: 0, checked: Instant::now(), eq: eq::EqChain::flat(), eq_id: 0 };
     let mut loaded = false;
     while !control.stopped() {
         match demux.unit().map_err(|e| e.to_string())? {
@@ -1070,7 +1079,7 @@ unsafe fn play_vod_file(
     out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32).map_err(hr)?;
     reader.SetCurrentMediaType(0, None, &out).map_err(hr)?;
     let format = Format { rate, channels, bits: 16, float: false };
-    let mut speaker = Speaker { control, output: None, epoch: 0, checked: Instant::now() };
+    let mut speaker = Speaker { control, output: None, epoch: 0, checked: Instant::now(), eq: eq::EqChain::flat(), eq_id: 0 };
     let mut loaded = false;
     while !control.stopped() {
         if let Some(secs) = control.settings.seek_request.lock().unwrap().take() {
@@ -1129,10 +1138,29 @@ struct Speaker<'a> {
     output: Option<AudioOutput>,
     epoch: u64,
     checked: Instant,
+    eq: eq::EqChain,
+    eq_id: u8,
 }
 
 impl Speaker<'_> {
     unsafe fn write(&mut self, pcm: &[u8], format: Format) -> Result<(), String> {
+        let preset = eq::EqPreset::from_u8(self.control.settings.eq_preset.load(Relaxed));
+        if preset == eq::EqPreset::Flat {
+            if self.eq_id != 0 {
+                self.eq.reset();
+                self.eq_id = 0;
+            }
+            return self.write_inner(pcm, format);
+        }
+        if self.eq_id != preset.id() || self.eq.channels() != format.channels as usize {
+            self.eq = eq::EqChain::new(preset, format.rate, format.channels as usize);
+            self.eq_id = preset.id();
+        }
+        let processed = self.eq.process_pcm(pcm, format);
+        self.write_inner(&processed, format)
+    }
+
+    unsafe fn write_inner(&mut self, pcm: &[u8], format: Format) -> Result<(), String> {
         let mut at = 0;
         loop {
             if self.control.stopped() {
@@ -1223,6 +1251,7 @@ mod tests {
                 addons: Mutex::new(Vec::new()),
                 source_label: Mutex::new(String::new()),
                 duration_hint: AtomicU64::new(0),
+                eq_preset: AtomicU8::new(0),
             }),
             tx,
         }

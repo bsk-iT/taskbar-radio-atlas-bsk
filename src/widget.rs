@@ -53,6 +53,9 @@ const CMD_SLEEP: usize = 11;
 const CMD_HOMEPAGE: usize = 12;
 const CMD_LYRICS: usize = 13;
 const CMD_MIXES: usize = 14;
+const CMD_EQ_FLAT: usize = 15;
+const CMD_EQ_BASS: usize = 16;
+const CMD_EQ_VOCAL: usize = 17;
 
 static CONTROLLER: AtomicIsize = AtomicIsize::new(0);
 
@@ -676,6 +679,17 @@ unsafe fn menu_anchor(controller: HWND, point: POINT) -> (i32, i32, TRACK_POPUP_
     }
 }
 
+fn saved_eq() -> String {
+    StateStore::new().and_then(|s| s.load()).map(|s| s.eq_preset).unwrap_or_else(|_| "flat".to_owned())
+}
+
+fn apply_eq(name: &str, id: u8) {
+    if let Ok(store) = StateStore::new() {
+        let _ = store.set_eq(name);
+    }
+    window::apply_eq_preset(id);
+}
+
 fn saved_flag(reconnect: bool) -> bool {
     StateStore::new().and_then(|s| s.load()).map(|s| if reconnect { s.reconnect } else { s.recording }).unwrap_or(false)
 }
@@ -703,6 +717,9 @@ unsafe fn show_menu(controller: HWND, point: Option<POINT>) {
     menu_item(menu, CMD_HOMEPAGE, "Página da estação", false);
     menu_item(menu, CMD_LYRICS, "Letra sincronizada", false);
     menu_item(menu, CMD_MIXES, "Mixes do histórico", false);
+    menu_item(menu, CMD_EQ_FLAT, "EQ: plano", saved_eq() == "flat");
+    menu_item(menu, CMD_EQ_BASS, "EQ: graves", saved_eq() == "bass");
+    menu_item(menu, CMD_EQ_VOCAL, "EQ: vocal", saved_eq() == "vocal");
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     menu_item(menu, CMD_COPY, "Copiar diagnóstico", false);
     menu_item(menu, CMD_EXIT, "Sair", false);
@@ -750,6 +767,9 @@ unsafe fn show_menu(controller: HWND, point: Option<POINT>) {
         }
         CMD_LYRICS => window::show_lyrics(),
         CMD_MIXES => window::show_mixes(),
+        CMD_EQ_FLAT => apply_eq("flat", 0),
+        CMD_EQ_BASS => apply_eq("bass", 1),
+        CMD_EQ_VOCAL => apply_eq("vocal", 2),
         CMD_COPY => match diag::report() {
             Some(text) if window::copy_text(&text) => {}
             Some(_) => message(controller, "Não foi possível copiar o diagnóstico. Tente novamente.", MB_ICONWARNING),
