@@ -352,9 +352,11 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
 
     let store = StateStore::new().ok();
     let saved = store.as_ref().map(|s| s.load());
-    let (volume, output, allow_fake_ip, reconnect, recording) = match &saved {
-        Some(Ok(state)) => (state.volume, state.output.clone(), state.allow_fake_ip, state.reconnect, state.recording),
-        _ => (70, String::new(), false, false, false),
+    let (volume, output, allow_fake_ip, reconnect, recording, addons) = match &saved {
+        Some(Ok(state)) => {
+            (state.volume, state.output.clone(), state.allow_fake_ip, state.reconnect, state.recording, state.addons.clone())
+        }
+        _ => (70, String::new(), false, false, false, Vec::new()),
     };
     let raw = hwnd.0 as isize;
     let player = Player::new(volume, &output, move || {
@@ -362,6 +364,7 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
     });
     player.set_reconnect(reconnect);
     player.set_recording(recording);
+    player.set_addons(addons);
     let buttons = player.clone();
     let controls = MediaControls::new(hwnd, move |button| match button {
         Button::Play => buttons.resume(),
@@ -2409,11 +2412,14 @@ impl App {
                 "Parado"
             } else if s.paused {
                 "Pausado"
+            } else if s.duration_secs.is_some() {
+                "Tocando"
             } else {
                 "Ao vivo"
             };
             let queue = if s.count > 1 { format!(" · {} estações na fila", s.count) } else { String::new() };
-            (format!("{state}{queue}"), false)
+            let source = if s.source_label.is_empty() { String::new() } else { format!(" · {}", s.source_label) };
+            (format!("{state}{queue}{source}"), false)
         };
         let status_rect = Rect { x: name_x, w: l.status.right() - name_x, ..l.status };
         let (rgb, alpha) = if urgent { (t.urgent, 1.0) } else { (t.foreground, 0.56) };

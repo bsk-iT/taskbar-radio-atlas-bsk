@@ -48,6 +48,13 @@ impl std::error::Error for StateError {
     }
 }
 
+/// One configured lossless add-on service (F11): normalized HTTPS base URL + display name.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AddonEntry {
+    pub url: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct State {
     pub favorites: Vec<Station>,
@@ -63,6 +70,8 @@ pub struct State {
     pub listenbrainz_token: String,
     /// Last day (`YYYY-MM-DD`) the update check ran; empty = never.
     pub update_checked: String,
+    /// Lossless add-on services in lookup order (max 10).
+    pub addons: Vec<AddonEntry>,
 }
 
 pub struct StateStore {
@@ -178,6 +187,39 @@ impl StateStore {
         })
     }
 
+    /// Register (or rename) an add-on service by its normalized base URL.
+    pub fn add_addon(&self, url: &str, name: &str) -> Result<State, StateError> {
+        let url = crate::addons::normalize_base(url).ok_or_else(|| StateError::InvalidInput("invalid addon url"))?;
+        let name: String = name.trim().chars().take(120).collect();
+        self.update(|data| {
+            let list = data.entry("addons".into()).or_insert_with(|| json!([]));
+            let items = list.as_array_mut().ok_or_else(|| StateError::InvalidInput("invalid addons"))?;
+            if let Some(existing) =
+                items.iter_mut().find(|i| i.get("url").and_then(Value::as_str) == Some(url.as_str()))
+            {
+                if !name.is_empty() {
+                    existing["name"] = json!(name);
+                }
+            } else {
+                if items.len() >= 10 {
+                    return Err(StateError::InvalidInput("addon limit reached"));
+                }
+                items.push(json!({ "url": url, "name": if name.is_empty() { "addon" } else { name.as_str() } }));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn remove_addon(&self, url: &str) -> Result<State, StateError> {
+        let url = crate::addons::normalize_base(url).unwrap_or_else(|| url.trim().to_owned());
+        self.update(|data| {
+            if let Some(items) = data.get_mut("addons").and_then(Value::as_array_mut) {
+                items.retain(|i| i.get("url").and_then(Value::as_str) != Some(url.as_str()));
+            }
+            Ok(())
+        })
+    }
+
     pub fn set_output(&self, output: &str) -> Result<State, StateError> {
         if !valid_output(output) {
             return Err(StateError::InvalidInput("invalid audio output"));
@@ -282,6 +324,25 @@ impl StateStore {
         if !update_checked.is_empty() && !valid_day(&update_checked) {
             return Err(self.invalid());
         }
+        let addons = match data.get("addons") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(rows)) => {
+                let mut entries: Vec<AddonEntry> = Vec::new();
+                for row in rows.iter().take(10) {
+                    let obj = row.as_object().ok_or_else(|| self.invalid())?;
+                    let raw_url = obj.get("url").and_then(Value::as_str).ok_or_else(|| self.invalid())?;
+                    let url = crate::addons::normalize_base(raw_url).ok_or_else(|| self.invalid())?;
+                    let name: String =
+                        obj.get("name").and_then(Value::as_str).unwrap_or("").chars().take(120).collect();
+                    let entry = AddonEntry { url: url.clone(), name: if name.is_empty() { "addon".into() } else { name } };
+                    if !entries.iter().any(|e| e.url == url) {
+                        entries.push(entry);
+                    }
+                }
+                entries
+            }
+            Some(_) => return Err(self.invalid()),
+        };
         Ok(State {
             favorites: list("favorites", 500)?,
             recent: list("recent", 30)?,
@@ -292,6 +353,7 @@ impl StateStore {
             recording: flag("recording")?,
             listenbrainz_token,
             update_checked,
+            addons,
         })
     }
 
@@ -531,6 +593,27 @@ mod tests {
         fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"reconnect":"yes"}"#).unwrap();
         assert!(matches!(f.store.load(), Err(StateError::InvalidState { .. })));
         fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"updateChecked":"ontem"}"#).unwrap();
+        assert!(matches!(f.store.load(), Err(StateError::InvalidState { .. })));
+    }
+
+    #[test]
+    fn addons_roundtrip_dedupe_and_validation() {
+        let f = Fixture::new();
+        assert!(f.store.load().unwrap().addons.is_empty());
+        let state = f.store.add_addon("https://addon.example/manifest.json", "Demo").unwrap();
+        assert_eq!(state.addons.len(), 1);
+        assert_eq!(state.addons[0].url, "https://addon.example/");
+        assert_eq!(state.addons[0].name, "Demo");
+        // Same service again renames instead of duplicating.
+        let state = f.store.add_addon("https://addon.example/", "Demo 2").unwrap();
+        assert_eq!(state.addons.len(), 1);
+        assert_eq!(state.addons[0].name, "Demo 2");
+        assert!(matches!(f.store.add_addon("http://addon.example", "x"), Err(StateError::InvalidInput(_))));
+        let state = f.store.remove_addon("https://addon.example/manifest.json").unwrap();
+        assert!(state.addons.is_empty());
+        fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"addons":[{"url":"http://x.example","name":"bad"}]}"#).unwrap();
+        assert!(matches!(f.store.load(), Err(StateError::InvalidState { .. })));
+        fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"addons":"nope"}"#).unwrap();
         assert!(matches!(f.store.load(), Err(StateError::InvalidState { .. })));
     }
 }
