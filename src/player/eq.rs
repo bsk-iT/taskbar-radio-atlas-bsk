@@ -126,9 +126,7 @@ impl EqChain {
     }
 
     pub fn reset(&mut self) {
-        for state in &mut self.states {
-            *state = [0.0, 0.0];
-        }
+        self.states.fill([0.0, 0.0]);
     }
 
     /// Process interleaved samples in place. Length not a multiple of channels is left alone.
