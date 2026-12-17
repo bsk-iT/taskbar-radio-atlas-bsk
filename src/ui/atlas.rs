@@ -25,6 +25,10 @@ pub enum Mode {
     TrackSearch,
     /// Synced lyrics lines for the playing track (F10); rows are `lyr:<index>` pseudo-stations.
     Lyrics,
+    /// Mix names derived from history (F12); rows are `mix:<index>` pseudo-stations.
+    Mixes,
+    /// Stations of one opened mix.
+    MixList,
 }
 
 /// A browse row: `tag:<name>` / `lang:<name>` uuid, display name carries the station count.
@@ -102,6 +106,8 @@ pub struct Atlas {
     /// Synced lyric lines of the current track (F10), empty until a hit lands.
     lyrics_lines: Vec<crate::lyrics::LyricLine>,
     lyrics_key: Option<String>,
+    /// History mixes (F12), recomputed by the window whenever a play lands.
+    mixes: Vec<crate::model::Mix>,
 }
 
 impl Atlas {
@@ -160,6 +166,14 @@ impl Atlas {
             return self.error().to_owned();
         }
         match self.mode() {
+            Mode::Mixes => {
+                if self.mixes.is_empty() {
+                    "Ouça algumas estações — os mixes nascem do histórico.".into()
+                } else {
+                    "Nenhum mix.".into()
+                }
+            }
+            Mode::MixList => "Mix vazio.".into(),
             Mode::Lyrics => {
                 if self.lyrics_key.is_none() {
                     "Toque uma estação ou faixa — a letra aparece aqui.".into()
@@ -235,7 +249,7 @@ impl Atlas {
     /// to 500 stations around it, saved lists play whole.
     pub fn play_selected(&self) -> Option<Effect> {
         // Browse rows have nothing to play; `activate_selected` turns them into a fetch.
-        if matches!(self.mode(), Mode::Tags | Mode::Languages | Mode::Lyrics) {
+        if matches!(self.mode(), Mode::Tags | Mode::Languages | Mode::Lyrics | Mode::Mixes) {
             return None;
         }
         let station = self.selected_station()?;
@@ -283,6 +297,14 @@ impl Atlas {
     /// User activation of the selected row: browse rows fetch their stations, the rest plays.
     pub fn activate_selected(&mut self) -> Option<Effect> {
         if self.mode() == Mode::Lyrics {
+            return None;
+        }
+        if self.mode() == Mode::Mixes {
+            let index = self.selected?;
+            if let Some(mix) = self.mixes.get(index) {
+                let stations = mix.stations.clone();
+                self.set_list(Mode::MixList, stations, true);
+            }
             return None;
         }
         if self.mode() == Mode::TrackSearch {
@@ -451,6 +473,37 @@ impl Atlas {
         }
         self.set_selection(Some(index), true);
         true
+    }
+
+    /// Open the mixes surface (mix contents arrive via `apply_mixes`).
+    pub fn show_mixes(&mut self) -> Vec<Effect> {
+        self.queued = None;
+        self.restore_playing_country();
+        self.fetch_error.clear();
+        let rows = self.mix_rows();
+        self.set_list(Mode::Mixes, rows, false);
+        Vec::new()
+    }
+
+    fn mix_rows(&self) -> Vec<Station> {
+        self.mixes
+            .iter()
+            .enumerate()
+            .map(|(i, mix)| Station {
+                uuid: format!("mix:{i}"),
+                name: format!("{} · {}", mix.name, mix.stations.len()),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// Fresh mixes from the window (startup + every recorded play).
+    pub fn apply_mixes(&mut self, mixes: Vec<crate::model::Mix>) {
+        self.mixes = mixes;
+        if self.mode() == Mode::Mixes {
+            let rows = self.mix_rows();
+            self.set_list(Mode::Mixes, rows, false);
+        }
     }
 
     pub fn browse_country(&mut self, code: &str, name: &str) -> Vec<Effect> {
@@ -831,6 +884,32 @@ mod tests {
     }
 
     #[test]
+    fn mixes_surface_opens_and_plays() {
+        let mut atlas = Atlas::new();
+        atlas.apply_mixes(vec![crate::model::Mix {
+            name: "Mais tocadas".into(),
+            stations: vec![
+                Station { uuid: "a".into(), name: "A".into(), ..Default::default() },
+                Station { uuid: "b".into(), name: "B".into(), ..Default::default() },
+            ],
+        }]);
+        atlas.show_mixes();
+        assert_eq!(atlas.mode(), Mode::Mixes);
+        assert_eq!(atlas.display()[0].name, "Mais tocadas · 2");
+        assert!(atlas.activate_selected().is_none());
+        // Opening the mix lands on its stations; activating plays the selected one.
+        assert_eq!(atlas.mode(), Mode::MixList);
+        assert_eq!(atlas.display().len(), 2);
+        match atlas.activate_selected() {
+            Some(Effect::Play(stations, index)) => {
+                assert_eq!(index, 0);
+                assert_eq!(stations[1].uuid, "b");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn lyrics_surface_shows_and_follows_lines() {
         let mut atlas = Atlas::new();
         atlas.show_lyrics();
@@ -911,6 +990,7 @@ mod tests {
             listenbrainz_token: String::new(),
             update_checked: String::new(),
             addons: Vec::new(),
+            history: Vec::new(),
         });
         atlas.show_saved(Mode::Favorites);
         atlas.set_selection(Some(2), false);

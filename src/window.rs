@@ -74,6 +74,10 @@ fn yt_client() -> &'static taskbar_radio_atlas_bsk::yt::Client {
     &YT_CLIENT
 }
 
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 enum Done {
     Fetch(Request, std::result::Result<Vec<Station>, String>),
     Expand(std::result::Result<Vec<Station>, String>),
@@ -397,7 +401,10 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let mut atlas = Atlas::new();
     match saved {
-        Some(Ok(state)) => atlas.apply_state(state),
+        Some(Ok(state)) => {
+            atlas.apply_mixes(model::derive_mixes(&state.history, epoch_secs()));
+            atlas.apply_state(state)
+        }
         Some(Err(_)) | None => atlas.local_error = "Não foi possível carregar as estações salvas".into(),
     }
     let theme = Theme::system();
@@ -547,6 +554,17 @@ pub fn bar_volume(step: i32) {
 
 pub fn copy_text(text: &str) -> bool {
     with_app(|app| unsafe { copy_to_clipboard(app.hwnd, text).is_ok() })
+}
+
+/// Open the panel on the history mixes surface (widget menu entry).
+pub fn show_mixes() {
+    show();
+    with_app(|app| {
+        app.refresh_mixes();
+        let effects = app.atlas.show_mixes();
+        app.run_effects(effects);
+        app.invalidate();
+    });
 }
 
 /// Open the panel on the lyrics surface for the playing track (widget menu entry).
@@ -1090,6 +1108,14 @@ impl App {
 
     // ---- player ----
 
+    /// Recompute the history mixes from the persisted plays.
+    fn refresh_mixes(&mut self) {
+        if let Some(state) = self.store.as_ref().and_then(|s| s.load().ok()) {
+            let mixes = model::derive_mixes(&state.history, epoch_secs());
+            self.atlas.apply_mixes(mixes);
+        }
+    }
+
     fn saved_flags(&self) -> (bool, bool) {
         self.store.as_ref().and_then(|s| s.load().ok()).map(|s| (s.reconnect, s.recording)).unwrap_or((false, false))
     }
@@ -1195,6 +1221,10 @@ impl App {
                     match store.played(station) {
                         Ok(state) => {
                             self.atlas.apply_state(state);
+                            if let Ok(state) = store.record_play(station, epoch_secs()) {
+                                let mixes = model::derive_mixes(&state.history, epoch_secs());
+                                self.atlas.apply_mixes(mixes);
+                            }
                             if self.atlas.local_error == "Não foi possível atualizar o histórico" {
                                 self.atlas.local_error.clear();
                             }
@@ -1397,7 +1427,11 @@ impl App {
 
     fn toggle_favorite(&mut self, station: Station) {
         // Browse rows (tag:/lang:) are navigation, not stations: never persist them as favorites.
-        if station.uuid.starts_with("tag:") || station.uuid.starts_with("lang:") || station.uuid.starts_with("lyr:") {
+        if station.uuid.starts_with("tag:")
+            || station.uuid.starts_with("lang:")
+            || station.uuid.starts_with("lyr:")
+            || station.uuid.starts_with("mix:")
+        {
             return;
         }
         let Some(store) = &self.store else {
@@ -1814,6 +1848,15 @@ impl App {
             }
             VK_RETURN => self.play_selected(),
             VK_SPACE => self.play_pause(),
+            VK_M => {
+                let effects = if matches!(self.atlas.mode(), Mode::Mixes | Mode::MixList) {
+                    self.atlas.show_world(false)
+                } else {
+                    self.refresh_mixes();
+                    self.atlas.show_mixes()
+                };
+                self.run_effects(effects);
+            }
             VK_L => {
                 let effects = if self.atlas.mode() == Mode::Lyrics {
                     self.atlas.show_world(false)

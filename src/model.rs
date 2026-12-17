@@ -113,6 +113,60 @@ pub fn stable_uuid(seed: &str) -> String {
     format!("{}-{}-{}-{}-{}", &all[0..8], &all[8..12], &all[12..16], &all[16..20], &all[20..32])
 }
 
+/// One recorded play (F12): the station snapshot as played and when (epoch seconds).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PlayEntry {
+    pub station: Station,
+    pub at: u64,
+}
+
+/// A named local mix derived from history (no network): stations ready for the queue.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mix {
+    pub name: String,
+    pub stations: Vec<Station>,
+}
+
+const WEEK_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Derive the history mixes at `now` (epoch seconds): most played, this week, long forgotten.
+/// Each station appears once per mix, with its latest snapshot; empty mixes are omitted.
+pub fn derive_mixes(history: &[PlayEntry], now: u64) -> Vec<Mix> {
+    use std::collections::HashMap;
+    // uuid -> (count, latest snapshot, last played at); history is chronological.
+    let mut stats: HashMap<String, (usize, Station, u64)> = HashMap::new();
+    for entry in history {
+        let slot = stats.entry(entry.station.uuid.clone()).or_insert((0, entry.station.clone(), entry.at));
+        slot.0 += 1;
+        slot.1 = entry.station.clone();
+        slot.2 = entry.at;
+    }
+    let mut ranked: Vec<(&usize, &Station, &u64)> = stats.values().map(|(n, s, at)| (n, s, at)).collect();
+
+    let mut by_count = ranked.clone();
+    by_count.sort_by(|a, b| b.0.cmp(a.0).then(b.2.cmp(a.2)));
+    let most_played: Vec<Station> = by_count.iter().take(50).map(|(_, s, _)| (*s).clone()).collect();
+
+    let week_start = now.saturating_sub(WEEK_SECS);
+    ranked.retain(|(_, _, at)| **at >= week_start);
+    ranked.sort_by(|a, b| b.2.cmp(a.2));
+    let this_week: Vec<Station> = ranked.iter().take(50).map(|(_, s, _)| (*s).clone()).collect();
+
+    let mut forgotten: Vec<(&usize, &Station, &u64)> =
+        stats.values().map(|(n, s, at)| (n, s, at)).filter(|(_, _, at)| **at < week_start).collect();
+    forgotten.sort_by(|a, b| a.2.cmp(b.2));
+    let long_forgotten: Vec<Station> = forgotten.iter().take(50).map(|(_, s, _)| (*s).clone()).collect();
+
+    [
+        Mix { name: "Mais tocadas".into(), stations: most_played },
+        Mix { name: "Da semana".into(), stations: this_week },
+        Mix { name: "Esquecidas".into(), stations: long_forgotten },
+    ]
+    .into_iter()
+    .filter(|mix| !mix.stations.is_empty())
+    .collect()
+}
+
 pub fn combine_stations(groups: &[&[Station]], maximum: Option<usize>, replace_duplicates: bool) -> Vec<Station> {
     let limit = maximum.filter(|&n| n > 0).unwrap_or(500);
     let mut output = Vec::new();
@@ -362,6 +416,34 @@ mod tests {
         assert_eq!((kelvin.artist.as_str(), kelvin.title.as_str()), ("Artist", "Song"));
         assert_eq!(track_parts("école fm: Artist - Song", "ÉCOLE FM").artist, "Artist");
         assert_eq!(track_parts("ΟΣ: Artist - Song", "ος").artist, "Artist");
+    }
+
+    #[test]
+    fn mixes_from_history() {
+        let station = |id: &str, name: &str| Station { uuid: id.into(), name: name.into(), ..Default::default() };
+        let now = 30 * 24 * 3600;
+        let old = now - 20 * 24 * 3600;
+        let recent = now - 3600;
+        let history = vec![
+            PlayEntry { station: station("a", "A old"), at: old },
+            PlayEntry { station: station("a", "A new"), at: recent },
+            PlayEntry { station: station("a", "A newest"), at: recent + 10 },
+            PlayEntry { station: station("b", "B"), at: old + 100 },
+            PlayEntry { station: station("c", "C"), at: recent },
+        ];
+        assert!(derive_mixes(&[], now).is_empty());
+        let mixes = derive_mixes(&history, now);
+        assert_eq!(mixes.len(), 3);
+        // Most played: A (3x, latest snapshot) first, then C (newer), then B.
+        assert_eq!(mixes[0].name, "Mais tocadas");
+        assert_eq!(mixes[0].stations.iter().map(|s| s.uuid.as_str()).collect::<Vec<_>>(), vec!["a", "c", "b"]);
+        assert_eq!(mixes[0].stations[0].name, "A newest");
+        // This week: A and C only, newest first.
+        assert_eq!(mixes[1].stations.iter().map(|s| s.uuid.as_str()).collect::<Vec<_>>(), vec!["a", "c"]);
+        // Forgotten: only B (A was replayed this week).
+        assert_eq!(mixes[2].name, "Esquecidas");
+        assert_eq!(mixes[2].stations.len(), 1);
+        assert_eq!(mixes[2].stations[0].uuid, "b");
     }
 
     #[test]
