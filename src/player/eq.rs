@@ -2,7 +2,7 @@
 //! decoded PCM inside `Speaker::write`, before the WASAPI render buffer. Pure DSP — no COM —
 //! so the whole chain is unit-testable in CI. Three presets only; no 15-band graph.
 
-use super::decode::Format;
+use super::output::Format;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EqPreset {
