@@ -78,35 +78,48 @@ fn run() -> Result<(), String> {
     println!("RESULT resolved client={} itag={} mime={}", choice.client_name, choice.itag, choice.mime);
     let _com = unsafe { Com::init().map_err(hr)? };
     // Bounded ranges in 4 MiB chunks: bare/open-ended full GETs get 403 from googlevideo.
-    const CHUNK: usize = 4 * 1024 * 1024;
+    const SMALL: u64 = 1024 * 1024;
+    const CHUNK: u64 = 4 * 1024 * 1024;
     let path = std::env::temp_dir().join(format!("spike-vod-url-{}.bin", std::process::id()));
     {
         use std::io::Write;
         let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
         let mut offset = 0u64;
+        let mut total: Option<u64> = None;
         loop {
+            let want = if total.is_none() { SMALL } else { CHUNK };
+            let end = (offset + want).min(total.unwrap_or(u64::MAX));
             let mut headers = choice.media_headers.clone();
-            headers.push(("Range".to_owned(), format!("bytes={offset}-{}", offset + CHUNK as u64 - 1)));
+            headers.push(("Range".to_owned(), format!("bytes={offset}-{}", end - 1)));
             let opts = net::Options {
                 connect_timeout: std::time::Duration::from_secs(10),
                 timeout: std::time::Duration::from_secs(60),
-                max_body: CHUNK,
+                max_body: CHUNK as usize,
                 https_only: true,
                 headers,
                 ..Default::default()
             };
             let response = net::get(&choice.url, &opts).map_err(|e| e.to_string())?;
-            println!("RESULT chunk_status={} bytes={} offset={offset}", response.status, response.body.len());
+            println!("RESULT chunk_status={} bytes={} offset={offset} total={total:?}", response.status, response.body.len());
             if !matches!(response.status, 200 | 206) {
                 return Err(format!("HTTP {}", response.status));
             }
-            let done = response.body.len() < CHUNK;
+            if total.is_none() {
+                total = response
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-range"))
+                    .and_then(|(_, value)| value.rsplit('/').next())
+                    .and_then(|n| n.trim().parse::<u64>().ok());
+            }
+            let done = response.status == 200 || total.is_some_and(|t| offset + response.body.len() as u64 >= t);
             file.write_all(&response.body).map_err(|e| e.to_string())?;
             offset += response.body.len() as u64;
             if done {
                 break;
             }
         }
+        println!("RESULT downloaded_total={offset}");
     }
     let path_text = path.to_string_lossy();
     let wide = HSTRING::from(path_text.as_ref());

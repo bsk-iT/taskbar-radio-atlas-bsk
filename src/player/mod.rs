@@ -867,17 +867,23 @@ fn download_stream_temp(choice: &crate::yt::StreamChoice, stem: &str) -> Result<
     // googlevideo answers a bare full GET (even open-ended Range) with 403; bounded Range
     // chunks are what its adaptive URLs are minted for. Download in 4 MiB ranges to a temp file.
     use std::io::Write;
-    const CHUNK: usize = 4 * 1024 * 1024;
+    const SMALL: u64 = 1024 * 1024;
+    const CHUNK: u64 = 4 * 1024 * 1024;
     let path = std::env::temp_dir().join(format!("radio-vod-{}-{stem}.bin", std::process::id()));
     let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    // First range stays small: an end past EOF earns a 403 from this CDN. Its Content-Range
+    // teaches the total size, and later ranges are clamped to it.
     let mut offset = 0u64;
+    let mut total: Option<u64> = None;
     loop {
+        let want = if total.is_none() { SMALL } else { CHUNK };
+        let end = (offset + want).min(total.unwrap_or(u64::MAX));
         let mut headers = choice.media_headers.clone();
-        headers.push(("Range".to_owned(), format!("bytes={offset}-{}", offset + CHUNK as u64 - 1)));
+        headers.push(("Range".to_owned(), format!("bytes={offset}-{}", end - 1)));
         let opts = net::Options {
             connect_timeout: Duration::from_secs(10),
             timeout: Duration::from_secs(60),
-            max_body: CHUNK,
+            max_body: CHUNK as usize,
             https_only: true,
             headers,
             ..Default::default()
@@ -887,7 +893,15 @@ fn download_stream_temp(choice: &crate::yt::StreamChoice, stem: &str) -> Result<
             let _ = std::fs::remove_file(&path);
             return Err(format!("HTTP {}", response.status));
         }
-        let done = response.body.len() < CHUNK;
+        if total.is_none() {
+            total = response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-range"))
+                .and_then(|(_, value)| value.rsplit('/').next())
+                .and_then(|n| n.trim().parse::<u64>().ok());
+        }
+        let done = response.status == 200 || total.is_some_and(|t| offset + response.body.len() as u64 >= t);
         file.write_all(&response.body).map_err(|e| e.to_string())?;
         offset += response.body.len() as u64;
         if done || offset > 256 * 1024 * 1024 {
