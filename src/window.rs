@@ -80,6 +80,7 @@ enum Done {
     Logo(String, std::result::Result<Logo, String>),
     Outputs(std::result::Result<Vec<Output>, String>),
     TrackSearch(Request, std::result::Result<Vec<taskbar_radio_atlas_bsk::yt::Track>, String>),
+    Lyrics(String, Option<taskbar_radio_atlas_bsk::lyrics::LyricsHit>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +211,7 @@ struct App {
     logo: Option<(String, Logo)>,
     logo_requested: String,
     last_track: Option<LastTrack>,
+    lyrics_requested: Option<String>,
     country_stamp: Option<SystemTime>,
     tx: Sender<Done>,
     rx: Receiver<Done>,
@@ -448,6 +450,7 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
         opened: bench,
         expanding: false,
         last_track: None,
+        lyrics_requested: None,
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     with_app(|app| {
@@ -536,6 +539,17 @@ pub fn bar_volume(step: i32) {
 
 pub fn copy_text(text: &str) -> bool {
     with_app(|app| unsafe { copy_to_clipboard(app.hwnd, text).is_ok() })
+}
+
+/// Open the panel on the lyrics surface for the playing track (widget menu entry).
+pub fn show_lyrics() {
+    show();
+    with_app(|app| {
+        let effects = app.atlas.show_lyrics();
+        app.run_effects(effects);
+        app.request_lyrics();
+        app.invalidate();
+    });
 }
 
 /// Re-push the saved reconnect/recording flags into the player (widget menu toggles).
@@ -992,6 +1006,15 @@ impl App {
                     }
                     self.run_effects(effects);
                 }
+                Done::Lyrics(key, hit) => {
+                    if self.lyrics_requested.as_ref() == Some(&key) {
+                        self.atlas.apply_lyrics(key, hit);
+                        if self.atlas.mode() == Mode::Lyrics {
+                            self.reveal_selection();
+                        }
+                        self.invalidate();
+                    }
+                }
                 Done::TrackSearch(request, result) => {
                     if let Err(e) = &result {
                         crate::diag::event("catalog", e);
@@ -1061,6 +1084,39 @@ impl App {
 
     fn saved_flags(&self) -> (bool, bool) {
         self.store.as_ref().and_then(|s| s.load().ok()).map(|s| (s.reconnect, s.recording)).unwrap_or((false, false))
+    }
+
+    /// Fetch lyrics for the current track once per artist+title (disc cache inside the fetcher).
+    fn request_lyrics(&mut self) {
+        let status = self.player.status();
+        let Some(station) = status.station.as_ref() else { return };
+        if !status.loaded {
+            self.lyrics_requested = None;
+            return;
+        }
+        let (artist, title) = if taskbar_radio_atlas_bsk::player::is_video_id(&station.url) {
+            (station.tags.clone(), station.name.clone())
+        } else {
+            let parts = model::track_parts(&status.title, &station.name);
+            (parts.artist.clone(), parts.title.clone())
+        };
+        if artist.trim().is_empty() || title.trim().is_empty() {
+            return;
+        }
+        let key = taskbar_radio_atlas_bsk::lyrics::cache_key(&artist, &title);
+        if self.lyrics_requested.as_ref() == Some(&key) {
+            return;
+        }
+        self.lyrics_requested = Some(key.clone());
+        let duration = status.duration_secs;
+        let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
+        std::thread::spawn(move || {
+            let hit = taskbar_radio_atlas_bsk::lyrics::fetch_cached(&artist, &title, duration);
+            let _ = tx.send(Done::Lyrics(key, hit));
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
+            }
+        });
     }
 
     /// ListenBrainz: a new ICY title closes the previous listen (30 s+) and opens `playing_now`.
@@ -1152,6 +1208,18 @@ impl App {
             self.clicked.clear();
         }
         self.scrobble_track(&status);
+        self.request_lyrics();
+        if self.atlas.mode() == Mode::Lyrics {
+            // VOD knows the position; live radio only knows time since the ICY title changed.
+            let position_ms = if status.duration_secs.is_some() {
+                (status.position_secs * 1_000).max(0)
+            } else {
+                self.last_track.as_ref().map_or(0, |t| t.since.elapsed().as_millis() as u64)
+            };
+            if self.atlas.follow_lyrics(position_ms) {
+                self.reveal_selection();
+            }
+        }
         if !self.volume_pending {
             self.volume = status.volume;
         }
@@ -1321,7 +1389,7 @@ impl App {
 
     fn toggle_favorite(&mut self, station: Station) {
         // Browse rows (tag:/lang:) are navigation, not stations: never persist them as favorites.
-        if station.uuid.starts_with("tag:") || station.uuid.starts_with("lang:") {
+        if station.uuid.starts_with("tag:") || station.uuid.starts_with("lang:") || station.uuid.starts_with("lyr:") {
             return;
         }
         let Some(store) = &self.store else {
@@ -1738,6 +1806,17 @@ impl App {
             }
             VK_RETURN => self.play_selected(),
             VK_SPACE => self.play_pause(),
+            VK_L => {
+                let effects = if self.atlas.mode() == Mode::Lyrics {
+                    self.atlas.show_world(false)
+                } else {
+                    self.atlas.show_lyrics()
+                };
+                self.run_effects(effects);
+                if self.atlas.mode() == Mode::Lyrics {
+                    self.request_lyrics();
+                }
+            }
             VK_LEFT | VK_RIGHT => {
                 if let Some(dur) = self.status.duration_secs {
                     let target = if vk == VK_LEFT {

@@ -3,6 +3,7 @@
 pub mod api;
 pub mod favicon;
 pub mod geo;
+pub mod lyrics;
 pub mod model;
 pub mod net;
 pub mod netguard;

@@ -51,6 +51,7 @@ const CMD_RECONNECT: usize = 9;
 const CMD_RECORD: usize = 10;
 const CMD_SLEEP: usize = 11;
 const CMD_HOMEPAGE: usize = 12;
+const CMD_LYRICS: usize = 13;
 
 static CONTROLLER: AtomicIsize = AtomicIsize::new(0);
 
@@ -699,6 +700,7 @@ unsafe fn show_menu(controller: HWND, point: Option<POINT>) {
     };
     menu_item(menu, CMD_SLEEP, &sleep_label, window::sleep_left_secs().is_some());
     menu_item(menu, CMD_HOMEPAGE, "Página da estação", false);
+    menu_item(menu, CMD_LYRICS, "Letra sincronizada", false);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     menu_item(menu, CMD_COPY, "Copiar diagnóstico", false);
     menu_item(menu, CMD_EXIT, "Sair", false);
@@ -744,6 +746,7 @@ unsafe fn show_menu(controller: HWND, point: Option<POINT>) {
                 message(controller, "A estação não publica uma página.", MB_ICONINFORMATION);
             }
         }
+        CMD_LYRICS => window::show_lyrics(),
         CMD_COPY => match diag::report() {
             Some(text) if window::copy_text(&text) => {}
             Some(_) => message(controller, "Não foi possível copiar o diagnóstico. Tente novamente.", MB_ICONWARNING),
