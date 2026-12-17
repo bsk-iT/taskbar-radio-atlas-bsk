@@ -120,7 +120,7 @@ impl StateStore {
             return Err(StateError::InvalidInput("invalid play"));
         }
         self.update(|data| {
-            let list = data.entry("history".into()).or_insert_with(|| json!([]));
+            let list = data.entry("history").or_insert_with(|| json!([]));
             let items = list.as_array_mut().ok_or(StateError::InvalidInput("invalid history"))?;
             let last_at = items
                 .last()
@@ -382,7 +382,7 @@ impl StateStore {
             listenbrainz_token,
             update_checked,
             addons,
-            history: decode_history(data.get("history"))?,
+            history: decode_history(&self.path, data.get("history"))?,
         })
     }
 
@@ -442,22 +442,22 @@ fn valid_day(day: &str) -> bool {
 }
 
 /// History entries are validated strictly (a malformed entry invalidates the file, like favorites).
-fn decode_history(value: Option<&Value>) -> Result<Vec<crate::model::PlayEntry>, StateError> {
+fn decode_history(path: &std::path::PathBuf, value: Option<&Value>) -> Result<Vec<crate::model::PlayEntry>, StateError> {
     let Some(Value::Array(rows)) = value else {
         return match value {
             None | Some(Value::Null) => Ok(Vec::new()),
-            _ => Err(StateError::InvalidState { line: 1, column: 1 }),
+            _ => Err(StateError::InvalidState { path: path.clone() }),
         };
     };
     let mut entries = Vec::new();
     for row in rows.iter().take(1_000) {
         let station: Station = serde_json::from_value(row.get("station").cloned().unwrap_or(Value::Null))
-            .map_err(|_| StateError::InvalidState { line: 1, column: 1 })?;
+            .map_err(|_| StateError::InvalidState { path: path.clone() })?;
         let at = row
             .get("at")
             .and_then(Value::as_u64)
             .filter(|at| *at > 0)
-            .ok_or(StateError::InvalidState { line: 1, column: 1 })?;
+            .ok_or(StateError::InvalidState { path: path.clone() })?;
         if !station.uuid.is_empty() {
             entries.push(crate::model::PlayEntry { station, at });
         }
