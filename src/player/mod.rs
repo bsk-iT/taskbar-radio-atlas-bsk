@@ -847,14 +847,9 @@ unsafe fn play_vod(id: u64, station: &Station, control: &Control, events: &Sende
     // A client can mint a URL the CDN then refuses (403 by client/IP): walk mint+download pairs.
     let client = crate::yt::Client::new();
     let mut errors = Vec::new();
-    // Two rounds: a fresh signed URL often succeeds where the previous session hit the limit.
-    for _round in 0..2 {
     for identity in &crate::yt::PLAYER_CLIENTS {
-        let attempt = client
-            .resolve_stream_with(&station.url, identity)
-            .and_then(|choice| download_stream_temp(&choice, &station.uuid).map(|path| (choice, path)));
-        match attempt {
-            Ok((_, path)) => {
+        match download_stream_temp(&client, identity, &station.url, &station.uuid) {
+            Ok(path) => {
                 let result = play_vod_file(id, station, control, events, &path);
                 let _ = std::fs::remove_file(&path);
                 return result;
@@ -862,11 +857,17 @@ unsafe fn play_vod(id: u64, station: &Station, control: &Control, events: &Sende
             Err(e) => errors.push(format!("{}: {e}", identity.name)),
         }
     }
-    }
     Err(errors.join(" · "))
 }
 
-fn download_stream_temp(choice: &crate::yt::StreamChoice, stem: &str) -> Result<std::path::PathBuf, String> {
+fn download_stream_temp(
+    client: &crate::yt::Client,
+    identity: &crate::yt::PlayerClient,
+    video_id: &str,
+    stem: &str,
+) -> Result<std::path::PathBuf, String> {
+    let mut choice = client.resolve_stream_with(video_id, identity)?;
+    let mut reresolves = 0u32;
     // googlevideo answers a bare full GET (even open-ended Range) with 403; bounded Range
     // chunks are what its adaptive URLs are minted for. Download in 4 MiB ranges to a temp file.
     use std::io::Write;
@@ -896,15 +897,22 @@ fn download_stream_temp(choice: &crate::yt::StreamChoice, stem: &str) -> Result<
         // The CDN 403s after ~1 MiB of sequential ranges on one signed URL (session/burst
         // limit): back off and retry the same chunk; the caller re-resolves on lasting failure.
         let mut retries = 0u32;
-        let response = loop {
+        let response = 'retry: loop {
             let response = net::get(&choice.url, &opts).map_err(|e| e.to_string())?;
             if matches!(response.status, 200 | 206) || !matches!(response.status, 403 | 429) {
                 break response;
             }
             retries += 1;
             if retries > 4 {
-                let _ = std::fs::remove_file(&path);
-                return Err(format!("HTTP {}", response.status));
+                // Signed URLs hit a byte/session ceiling mid-file: mint a fresh one and resume.
+                if reresolves >= 6 {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("HTTP {}", response.status));
+                }
+                reresolves += 1;
+                choice = client.resolve_stream_with(video_id, identity)?;
+                retries = 0;
+                continue 'retry;
             }
             thread::sleep(Duration::from_millis(200 << (retries - 1)));
         };

@@ -68,13 +68,13 @@ fn run() -> Result<(), String> {
                 });
                 println!("RESULT probe client={} itag={} probe={probe:?}", choice.client_name, choice.itag);
                 if matches!(probe, Ok((200 | 206, n)) if n > 0) && chosen.is_none() {
-                    chosen = Some(choice);
+                    chosen = Some((*identity, choice));
                 }
             }
             Err(e) => println!("RESULT probe client={} resolve_err={e}", identity.name),
         }
     }
-    let choice = chosen.ok_or("nenhum cliente com mídia acessível")?;
+    let (identity, mut choice) = chosen.ok_or("nenhum cliente com mídia acessível")?;
     println!("RESULT resolved client={} itag={} mime={}", choice.client_name, choice.itag, choice.mime);
     let _com = unsafe { Com::init().map_err(hr)? };
     // 64 KiB ranges: long ranges get 403 from googlevideo at any offset (CI probes,
@@ -101,7 +101,8 @@ fn run() -> Result<(), String> {
                 ..Default::default()
             };
             let mut retries = 0u32;
-            let response = loop {
+            let mut reresolves = 0u32;
+            let response = 'retry: loop {
                 let response = net::get(&choice.url, &opts).map_err(|e| e.to_string())?;
                 if matches!(response.status, 200 | 206) || !matches!(response.status, 403 | 429) {
                     break response;
@@ -109,7 +110,14 @@ fn run() -> Result<(), String> {
                 retries += 1;
                 println!("RESULT chunk_retry={retries} status={} offset={offset}", response.status);
                 if retries > 4 {
-                    return Err(format!("HTTP {}", response.status));
+                    if reresolves >= 6 {
+                        return Err(format!("HTTP {}", response.status));
+                    }
+                    reresolves += 1;
+                    choice = client.resolve_stream_with(&video_id, &identity)?;
+                    println!("RESULT reresolved={reresolves} itag={}", choice.itag);
+                    retries = 0;
+                    continue 'retry;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200 << (retries - 1)));
             };
