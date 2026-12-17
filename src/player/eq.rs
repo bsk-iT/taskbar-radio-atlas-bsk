@@ -103,7 +103,8 @@ impl Biquad {
 pub struct EqChain {
     preset: EqPreset,
     sections: Vec<Biquad>,
-    states: Vec<[f32; 2]>,
+    /// Per-channel, per-section DF-II state: `states[channel][section]`.
+    states: Vec<Vec<[f32; 2]>>,
     channels: usize,
 }
 
@@ -113,10 +114,11 @@ impl EqChain {
     }
 
     pub fn new(preset: EqPreset, rate: u32, channels: usize) -> Self {
+        let sections = preset.sections(rate.max(1) as f32);
         Self {
+            states: vec![vec![[0.0, 0.0]; sections.len()]; channels.max(1)],
             preset,
-            sections: preset.sections(rate.max(1) as f32),
-            states: vec![[0.0, 0.0]; channels.max(1)],
+            sections,
             channels: channels.max(1),
         }
     }
@@ -126,7 +128,9 @@ impl EqChain {
     }
 
     pub fn reset(&mut self) {
-        self.states.fill([0.0, 0.0]);
+        for channel in &mut self.states {
+            channel.fill([0.0, 0.0]);
+        }
     }
 
     /// Process interleaved samples in place. Length not a multiple of channels is left alone.
@@ -136,7 +140,7 @@ impl EqChain {
         }
         for frame in samples.chunks_exact_mut(self.channels) {
             for (channel, sample) in frame.iter_mut().enumerate() {
-                for (section, state) in self.sections.iter().zip(self.states.iter_mut().skip(channel)) {
+                for (section, state) in self.sections.iter().zip(self.states[channel].iter_mut()) {
                     *sample = section.process(state, *sample);
                 }
             }
@@ -245,6 +249,12 @@ mod tests {
         let mut stereo = vec![0.0f32; 200];
         stereo[0] = 1.0;
         let mut chain = EqChain::new(EqPreset::Bass, rate, 2);
+        chain.process(&mut stereo);
+        assert!(stereo.iter().skip(1).step_by(2).all(|s| *s == 0.0));
+        // Two-section preset (Vocal) must not leak either: states are per channel × section.
+        let mut stereo = vec![0.0f32; 200];
+        stereo[0] = 1.0;
+        let mut chain = EqChain::new(EqPreset::Vocal, rate, 2);
         chain.process(&mut stereo);
         assert!(stereo.iter().skip(1).step_by(2).all(|s| *s == 0.0));
     }
