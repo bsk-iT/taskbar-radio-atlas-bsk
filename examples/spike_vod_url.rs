@@ -3,7 +3,7 @@
 //! session transport in `player::play_vod`. Prints `RESULT`, exit 1 on first failure.
 //! Usage: `spike_vod_url [videoId]` (default: dQw4w9WgXcQ).
 
-use windows::core::{Error, Result, HSTRING, PCWSTR};
+use windows::core::{Error, HSTRING, PCWSTR};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
@@ -15,7 +15,7 @@ fn hr(e: Error) -> String {
 
 struct Com;
 impl Com {
-    unsafe fn init() -> Result<Self> {
+    unsafe fn init() -> windows::core::Result<Self> {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_LITE) {
             CoUninitialize();
