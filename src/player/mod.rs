@@ -82,7 +82,7 @@ enum Command {
     ToggleMute,
     Output(String),
     PlayTracks(Vec<crate::yt::Track>, usize),
-    AppendTracks(Vec<crate::yt::Track>),
+    AppendTracks(u64, Vec<crate::yt::Track>),
     SeekSecs(u64),
     TrackEnded(u64),
     SetReconnect(bool),
@@ -459,7 +459,7 @@ impl Engine {
                     self.spawn_next_fetch(seed);
                 }
             }
-            Command::AppendTracks(tracks) => {
+            Command::AppendTracks(gen, tracks) if gen == self.generation => {
                 for track in tracks {
                     let station = track.to_station();
                     if self.queue.len() >= 50 || self.queue.iter().any(|s| s.uuid == station.uuid) {
@@ -529,7 +529,7 @@ impl Engine {
             | Command::SleepReached(..)
             | Command::Retry(..)
             | Command::Fallback(..)
-            | Command::TrackEnded(..) => {}
+            |             Command::TrackEnded(..) | Command::AppendTracks(..) => {}
             Command::Title(id, title) if current(id, &self.session) => self.title = title,
             Command::Loaded(id) if current(id, &self.session) => {
                 self.loaded = true;
@@ -637,10 +637,11 @@ impl Engine {
         if !is_video_id(&video_id) {
             return;
         }
+        let gen = self.generation;
         let tx = self.tx.clone();
         thread::spawn(move || {
             if let Ok(tracks) = crate::yt::Client::new().next(&video_id) {
-                let _ = tx.send(Command::AppendTracks(tracks));
+                let _ = tx.send(Command::AppendTracks(gen, tracks));
             }
         });
     }
@@ -1275,7 +1276,10 @@ mod tests {
         e.handle(Command::TrackEnded(id));
         assert_eq!(e.status().station.unwrap().url, "BBBBBBBBBBB");
         assert_eq!(e.status().duration_secs, Some(62));
-        e.handle(Command::AppendTracks(vec![track("BBBBBBBBBBB", "Two", 62), track("CCCCCCCCCCC", "Three", 63)]));
+        e.handle(Command::AppendTracks(e.generation, vec![track("BBBBBBBBBBB", "Two", 62), track("CCCCCCCCCCC", "Three", 63)]));
+        // A fetch started for an older queue position must not append into the current one.
+        e.handle(Command::AppendTracks(999, vec![track("DDDDDDDDDDD", "Stale", 10)]));
+        assert_eq!(e.status().count, 3);
         assert_eq!(e.status().count, 3);
         // Stale TrackEnded (old session) is ignored.
         e.handle(Command::TrackEnded(id));
