@@ -65,7 +65,7 @@ fn run(args: &[&str]) -> Result<(), String> {
             state.recording,
             if state.listenbrainz_token.is_empty() { "off" } else { "on" },
             if state.update_checked.is_empty() { "(never)" } else { &state.update_checked },
-            &state.eq_preset,
+            state.eq_preset,
             state.addons.len()
         );
         return Ok(());
