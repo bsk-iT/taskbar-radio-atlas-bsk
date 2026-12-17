@@ -1163,10 +1163,17 @@ unsafe fn play_reader(
 ) -> Result<(), String> {
     // Probed duration feeds the seekbar when the queue slot does not know one (local files).
     if let Ok(probe) = reader.GetPresentationAttribute(0, &MF_PD_DURATION) {
-        if let Ok(hns) = probe.i64() {
-            if hns > 0 {
-                control.settings.duration_hint.store((hns / 10_000_000) as u64, Relaxed);
+        // COM PROPVARIANT layout: VARTYPE (u16) first, then the 8-byte union. VT_I8 = 20.
+        let hns = unsafe {
+            let base = &probe as *const windows::core::PROPVARIANT as *const u8;
+            if std::ptr::read_unaligned(base.cast::<u16>()) == 20 {
+                std::ptr::read_unaligned(base.add(8).cast::<i64>())
+            } else {
+                0
             }
+        };
+        if hns > 0 {
+            control.settings.duration_hint.store((hns / 10_000_000) as u64, Relaxed);
         }
     }
     let native = reader.GetNativeMediaType(0, 0).map_err(hr)?;
