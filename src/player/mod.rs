@@ -1162,11 +1162,11 @@ unsafe fn play_reader(
     reader: IMFSourceReader,
 ) -> Result<(), String> {
     // Probed duration feeds the seekbar when the queue slot does not know one (local files).
-    let mut probe = windows::core::PROPVARIANT::default();
-    if reader.GetPresentationAttribute(0, &MF_PD_DURATION, &mut probe).is_ok() {
-        let hns = unsafe { probe.Anonymous.Anonymous.llVal };
-        if hns > 0 {
-            control.settings.duration_hint.store((hns / 10_000_000) as u64, Relaxed);
+    if let Ok(probe) = reader.GetPresentationAttribute(0, &MF_PD_DURATION) {
+        if let Ok(hns) = probe.i64() {
+            if hns > 0 {
+                control.settings.duration_hint.store((hns / 10_000_000) as u64, Relaxed);
+            }
         }
     }
     let native = reader.GetNativeMediaType(0, 0).map_err(hr)?;

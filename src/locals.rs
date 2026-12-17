@@ -41,7 +41,7 @@ pub fn scan_dir(root: &Path) -> Result<Vec<Station>, String> {
         }
     }
     files.sort_by_key(|p| p.to_string_lossy().to_lowercase());
-    Ok(files.iter().map(station_from_path).collect())
+    Ok(files.iter().map(|p| station_from_path(p)).collect())
 }
 
 fn is_audio(path: &Path) -> bool {
