@@ -852,12 +852,16 @@ unsafe fn play_vod(id: u64, station: &Station, control: &Control, events: &Sende
 }
 
 fn download_stream_temp(choice: &crate::yt::StreamChoice, stem: &str) -> Result<std::path::PathBuf, String> {
+    // googlevideo answers a bare full GET with 403; the open-ended Range is what its
+    // adaptive URLs are minted for (206 with the whole body when the range covers it).
+    let mut headers = choice.media_headers.clone();
+    headers.push(("Range".to_owned(), "bytes=0-".to_owned()));
     let opts = net::Options {
         connect_timeout: Duration::from_secs(10),
         timeout: Duration::from_secs(180),
         max_body: 256 * 1024 * 1024,
         https_only: true,
-        headers: choice.media_headers.clone(),
+        headers,
         ..Default::default()
     };
     let response = net::get(&choice.url, &opts).map_err(|e| e.to_string())?;
