@@ -972,7 +972,7 @@ unsafe fn play_vod_file(
         }
         let Some((ts, float_pcm)) = read_vod_sample(&reader)? else { break };
         let mut pcm16 = Vec::with_capacity(float_pcm.len() / 2);
-        for chunk in float_pcm.chunks_exact(4) {
+        for chunk in float_pcm.as_chunks::<4>().0 {
             let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).clamp(-1.0, 1.0);
             pcm16.extend_from_slice(&((f * 32767.0) as i16).to_le_bytes());
         }
@@ -980,6 +980,7 @@ unsafe fn play_vod_file(
         control.settings.position_secs.store((ts / 10_000_000).max(0) as u64, Relaxed);
         if !loaded {
             loaded = true;
+            let _ = events.send(Command::Title(id, station.name.clone()));
             let _ = events.send(Command::Loaded(id));
         }
     }
