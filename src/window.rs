@@ -2188,7 +2188,8 @@ impl App {
             Mode::Recent => 6,
             _ => 0,
         };
-        for (i, label) in ["Mundo", "Top", "Gêneros", "Idiomas", "Músicas", "Favoritos", "Recentes"].iter().enumerate() {
+        for (i, label) in ["Mundo", "Top", "Gêneros", "Idiomas", "Músicas", "Favoritos", "Recentes"].iter().enumerate()
+        {
             let r = l.tabs[i];
             if self.hot(Hit::Tab(i)) {
                 c.round(r.inset(2.0, layout::EDGE), 4.0, t.hover_fill(), 1.0);
