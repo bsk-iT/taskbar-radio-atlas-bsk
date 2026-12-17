@@ -442,7 +442,10 @@ fn valid_day(day: &str) -> bool {
 }
 
 /// History entries are validated strictly (a malformed entry invalidates the file, like favorites).
-fn decode_history(path: &std::path::PathBuf, value: Option<&Value>) -> Result<Vec<crate::model::PlayEntry>, StateError> {
+fn decode_history(
+    path: &std::path::PathBuf,
+    value: Option<&Value>,
+) -> Result<Vec<crate::model::PlayEntry>, StateError> {
     let Some(Value::Array(rows)) = value else {
         return match value {
             None | Some(Value::Null) => Ok(Vec::new()),
