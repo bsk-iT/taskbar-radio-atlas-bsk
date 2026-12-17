@@ -334,7 +334,8 @@ impl StateStore {
                     let url = crate::addons::normalize_base(raw_url).ok_or_else(|| self.invalid())?;
                     let name: String =
                         obj.get("name").and_then(Value::as_str).unwrap_or("").chars().take(120).collect();
-                    let entry = AddonEntry { url: url.clone(), name: if name.is_empty() { "addon".into() } else { name } };
+                    let entry =
+                        AddonEntry { url: url.clone(), name: if name.is_empty() { "addon".into() } else { name } };
                     if !entries.iter().any(|e| e.url == url) {
                         entries.push(entry);
                     }
@@ -611,7 +612,8 @@ mod tests {
         assert!(matches!(f.store.add_addon("http://addon.example", "x"), Err(StateError::InvalidInput(_))));
         let state = f.store.remove_addon("https://addon.example/manifest.json").unwrap();
         assert!(state.addons.is_empty());
-        fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"addons":[{"url":"http://x.example","name":"bad"}]}"#).unwrap();
+        fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"addons":[{"url":"http://x.example","name":"bad"}]}"#)
+            .unwrap();
         assert!(matches!(f.store.load(), Err(StateError::InvalidState { .. })));
         fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"addons":"nope"}"#).unwrap();
         assert!(matches!(f.store.load(), Err(StateError::InvalidState { .. })));

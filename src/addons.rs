@@ -121,7 +121,11 @@ pub struct Client {
 
 impl Client {
     pub fn new(base: &str) -> Option<Self> {
-        normalize_base(base).map(|base| Self { base, manifest_cache: Mutex::new(None), cooldown_until: Mutex::new(None) })
+        normalize_base(base).map(|base| Self {
+            base,
+            manifest_cache: Mutex::new(None),
+            cooldown_until: Mutex::new(None),
+        })
     }
 
     pub fn base(&self) -> &str {
@@ -164,11 +168,7 @@ impl Client {
     }
 
     fn url_with(&self, path: &str, params: &[(String, String)]) -> String {
-        let query = params
-            .iter()
-            .map(|(k, v)| format!("{k}={}", crate::api::encode(v)))
-            .collect::<Vec<_>>()
-            .join("&");
+        let query = params.iter().map(|(k, v)| format!("{k}={}", crate::api::encode(v))).collect::<Vec<_>>().join("&");
         if query.is_empty() {
             format!("{}{path}", self.base)
         } else {
@@ -213,7 +213,9 @@ fn parse_manifest(raw: &Value) -> Result<Manifest, String> {
         return Err("sem manifesto de addon".into());
     }
     if let Some(resources) = raw.get("resources").and_then(Value::as_array) {
-        if !resources.is_empty() && !resources.iter().any(|r| r.as_str().is_some_and(|s| s.eq_ignore_ascii_case("search"))) {
+        if !resources.is_empty()
+            && !resources.iter().any(|r| r.as_str().is_some_and(|s| s.eq_ignore_ascii_case("search")))
+        {
             return Err("addon sem suporte a busca".into());
         }
     }
@@ -263,7 +265,11 @@ fn parse_manifest(raw: &Value) -> Result<Manifest, String> {
         id: id.to_owned(),
         name: {
             let name = text_of(raw, "name").trim();
-            if name.is_empty() { id.to_owned() } else { name.to_owned() }
+            if name.is_empty() {
+                id.to_owned()
+            } else {
+                name.to_owned()
+            }
         },
         allow_downloads: flag("allowDownloads").unwrap_or(true),
         defaults,
@@ -305,7 +311,11 @@ fn normalized_codec(value: &str) -> String {
     let value = value.split(';').next().unwrap_or("").trim();
     let value = value.strip_prefix("audio/").unwrap_or(value);
     let value = value.strip_prefix("x-").unwrap_or(value);
-    if value == "mpeg" { "mp3".to_owned() } else { value.to_owned() }
+    if value == "mpeg" {
+        "mp3".to_owned()
+    } else {
+        value.to_owned()
+    }
 }
 
 fn parse_stream(raw: &Value) -> Result<ResolvedStream, String> {
@@ -395,7 +405,8 @@ fn normalize(text: &str) -> String {
         .join(" ")
 }
 
-const VERSION_WORDS: [&str; 10] = ["live", "remix", "acoustic", "sped", "nightcore", "instrumental", "karaoke", "reverb", "slowed", "8d"];
+const VERSION_WORDS: [&str; 10] =
+    ["live", "remix", "acoustic", "sped", "nightcore", "instrumental", "karaoke", "reverb", "slowed", "8d"];
 
 struct TitleParts {
     words: Vec<String>,

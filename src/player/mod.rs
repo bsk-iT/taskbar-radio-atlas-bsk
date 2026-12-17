@@ -867,7 +867,10 @@ pub fn is_video_id(url: &str) -> bool {
 /// known-good fallback. Returns the temp file path and sets the source badge.
 fn try_addon_download(station: &Station, control: &Control) -> Option<std::path::PathBuf> {
     let addons = control.settings.addons.lock().unwrap().clone();
-    let duration = { let d = control.settings.duration_hint.load(Relaxed); (d > 0).then_some(d) };
+    let duration = {
+        let d = control.settings.duration_hint.load(Relaxed);
+        (d > 0).then_some(d)
+    };
     for entry in &addons {
         let Some(client) = crate::addons::Client::new(&entry.url) else { continue };
         let Ok(manifest) = client.manifest() else { continue };

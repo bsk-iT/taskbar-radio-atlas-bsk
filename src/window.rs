@@ -353,9 +353,14 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
     let store = StateStore::new().ok();
     let saved = store.as_ref().map(|s| s.load());
     let (volume, output, allow_fake_ip, reconnect, recording, addons) = match &saved {
-        Some(Ok(state)) => {
-            (state.volume, state.output.clone(), state.allow_fake_ip, state.reconnect, state.recording, state.addons.clone())
-        }
+        Some(Ok(state)) => (
+            state.volume,
+            state.output.clone(),
+            state.allow_fake_ip,
+            state.reconnect,
+            state.recording,
+            state.addons.clone(),
+        ),
         _ => (70, String::new(), false, false, false, Vec::new()),
     };
     let raw = hwnd.0 as isize;
