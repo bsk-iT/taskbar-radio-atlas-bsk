@@ -46,20 +46,37 @@ fn run() -> Result<(), String> {
     let choice = Client::new().resolve_stream(&video_id)?;
     println!("RESULT resolved client={} itag={} mime={}", choice.client_name, choice.itag, choice.mime);
     let _com = unsafe { Com::init().map_err(hr)? };
-    let mut headers = choice.media_headers.clone();
-    headers.push(("Range".to_owned(), "bytes=0-".to_owned()));
-    let opts = net::Options {
-        connect_timeout: std::time::Duration::from_secs(10),
-        timeout: std::time::Duration::from_secs(180),
-        max_body: 256 * 1024 * 1024,
-        https_only: true,
-        headers,
-        ..Default::default()
-    };
-    let response = net::get(&choice.url, &opts).map_err(|e| e.to_string())?;
-    println!("RESULT downloaded_status={} bytes={}", response.status, response.body.len());
+    // Bounded ranges in 4 MiB chunks: bare/open-ended full GETs get 403 from googlevideo.
+    const CHUNK: usize = 4 * 1024 * 1024;
     let path = std::env::temp_dir().join(format!("spike-vod-url-{}.bin", std::process::id()));
-    std::fs::write(&path, &response.body).map_err(|e| e.to_string())?;
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+        let mut offset = 0u64;
+        loop {
+            let mut headers = choice.media_headers.clone();
+            headers.push(("Range".to_owned(), format!("bytes={offset}-{}", offset + CHUNK as u64 - 1)));
+            let opts = net::Options {
+                connect_timeout: std::time::Duration::from_secs(10),
+                timeout: std::time::Duration::from_secs(60),
+                max_body: CHUNK,
+                https_only: true,
+                headers,
+                ..Default::default()
+            };
+            let response = net::get(&choice.url, &opts).map_err(|e| e.to_string())?;
+            println!("RESULT chunk_status={} bytes={} offset={offset}", response.status, response.body.len());
+            if !matches!(response.status, 200 | 206) {
+                return Err(format!("HTTP {}", response.status));
+            }
+            let done = response.body.len() < CHUNK;
+            file.write_all(&response.body).map_err(|e| e.to_string())?;
+            offset += response.body.len() as u64;
+            if done {
+                break;
+            }
+        }
+    }
     let path_text = path.to_string_lossy();
     let wide = HSTRING::from(path_text.as_ref());
     let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).map_err(hr)? };

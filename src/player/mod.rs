@@ -852,24 +852,36 @@ unsafe fn play_vod(id: u64, station: &Station, control: &Control, events: &Sende
 }
 
 fn download_stream_temp(choice: &crate::yt::StreamChoice, stem: &str) -> Result<std::path::PathBuf, String> {
-    // googlevideo answers a bare full GET with 403; the open-ended Range is what its
-    // adaptive URLs are minted for (206 with the whole body when the range covers it).
-    let mut headers = choice.media_headers.clone();
-    headers.push(("Range".to_owned(), "bytes=0-".to_owned()));
-    let opts = net::Options {
-        connect_timeout: Duration::from_secs(10),
-        timeout: Duration::from_secs(180),
-        max_body: 256 * 1024 * 1024,
-        https_only: true,
-        headers,
-        ..Default::default()
-    };
-    let response = net::get(&choice.url, &opts).map_err(|e| e.to_string())?;
-    if !(200..300).contains(&response.status) {
-        return Err(format!("HTTP {}", response.status));
-    }
+    // googlevideo answers a bare full GET (even open-ended Range) with 403; bounded Range
+    // chunks are what its adaptive URLs are minted for. Download in 4 MiB ranges to a temp file.
+    use std::io::Write;
+    const CHUNK: usize = 4 * 1024 * 1024;
     let path = std::env::temp_dir().join(format!("radio-vod-{}-{stem}.bin", std::process::id()));
-    std::fs::write(&path, &response.body).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    let mut offset = 0u64;
+    loop {
+        let mut headers = choice.media_headers.clone();
+        headers.push(("Range".to_owned(), format!("bytes={offset}-{}", offset + CHUNK as u64 - 1)));
+        let opts = net::Options {
+            connect_timeout: Duration::from_secs(10),
+            timeout: Duration::from_secs(60),
+            max_body: CHUNK,
+            https_only: true,
+            headers,
+            ..Default::default()
+        };
+        let response = net::get(&choice.url, &opts).map_err(|e| e.to_string())?;
+        if !matches!(response.status, 200 | 206) {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("HTTP {}", response.status));
+        }
+        let done = response.body.len() < CHUNK;
+        file.write_all(&response.body).map_err(|e| e.to_string())?;
+        offset += response.body.len() as u64;
+        if done || offset > 256 * 1024 * 1024 {
+            break;
+        }
+    }
     Ok(path)
 }
 
