@@ -451,9 +451,13 @@ fn decode_history(value: Option<&Value>) -> Result<Vec<crate::model::PlayEntry>,
     };
     let mut entries = Vec::new();
     for row in rows.iter().take(1_000) {
-        let station: Station =
-            serde_json::from_value(row.get("station").cloned().unwrap_or(Value::Null)).map_err(|_| StateError::InvalidState { line: 1, column: 1 })?;
-        let at = row.get("at").and_then(Value::as_u64).filter(|at| *at > 0).ok_or(StateError::InvalidState { line: 1, column: 1 })?;
+        let station: Station = serde_json::from_value(row.get("station").cloned().unwrap_or(Value::Null))
+            .map_err(|_| StateError::InvalidState { line: 1, column: 1 })?;
+        let at = row
+            .get("at")
+            .and_then(Value::as_u64)
+            .filter(|at| *at > 0)
+            .ok_or(StateError::InvalidState { line: 1, column: 1 })?;
         if !station.uuid.is_empty() {
             entries.push(crate::model::PlayEntry { station, at });
         }
@@ -680,15 +684,22 @@ mod tests {
         assert!(matches!(f.store.record_play(&station(2), 0), Err(StateError::InvalidInput(_))));
         // Cap: a 1 000-entry file + one new play stays at 1 000, oldest dropped.
         let rows: Vec<String> = (0..1_000)
-            .map(|i| format!(r#"{{"station":{{"uuid":"u{i}","name":"S{i}","url":"https://x.example/s"}},"at":{}}}"#, 10_000 + i))
+            .map(|i| {
+                format!(
+                    r#"{{"station":{{"uuid":"u{i}","name":"S{i}","url":"https://x.example/s"}},"at":{}}}"#,
+                    10_000 + i
+                )
+            })
             .collect();
         fs::write(&f.store.path, format!(r#"{{"favorites":[],"recent":[],"history":[{}]}}"#, rows.join(","))).unwrap();
         let state = f.store.record_play(&station(9), 99_999).unwrap();
         assert_eq!(state.history.len(), 1_000);
         assert_eq!(state.history[0].station.uuid, "u1");
-        fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"history":[{"station":{"uuid":""},"at":1}]}"#).unwrap();
+        fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"history":[{"station":{"uuid":""},"at":1}]}"#)
+            .unwrap();
         assert!(f.store.load().unwrap().history.is_empty());
-        fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"history":[{"station":{"uuid":"u"},"at":0}]}"#).unwrap();
+        fs::write(&f.store.path, br#"{"favorites":[],"recent":[],"history":[{"station":{"uuid":"u"},"at":0}]}"#)
+            .unwrap();
         assert!(matches!(f.store.load(), Err(StateError::InvalidState { .. })));
     }
 }
