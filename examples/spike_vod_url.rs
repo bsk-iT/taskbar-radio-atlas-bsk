@@ -76,6 +76,8 @@ fn run() -> Result<(), String> {
     }
     let (identity, mut choice) = chosen.ok_or("nenhum cliente com mídia acessível")?;
     println!("RESULT resolved client={} itag={} mime={}", choice.client_name, choice.itag, choice.mime);
+    let mut capped = false;
+    let decode = || -> Result<(), String> {
     let _com = unsafe { Com::init().map_err(hr)? };
     // 64 KiB ranges: long ranges get 403 from googlevideo at any offset (CI probes,
     // runs 50055037691/50055899730); small ranges at nonzero offsets stay 206.
@@ -114,6 +116,7 @@ fn run() -> Result<(), String> {
                     // at the same offset still 403s. The prefix is enough to prove decode+seek.
                     if offset >= 256 * 1024 {
                         println!("RESULT download_capped_at={offset} (CDN ceiling)");
+                        capped = true;
                         break 'download;
                     }
                     if reresolves >= 6 {
@@ -180,6 +183,13 @@ fn run() -> Result<(), String> {
     println!("RESULT seek_forward first_ts_s={fwd_s:.3} bytes={}", fwd.1);
     if fwd.1 == 0 || fwd_s < 29.0 {
         return Err(format!("seek na URL não pousou (ts={fwd_s:.3})"));
+    }
+    Ok(())
+    };
+    match decode() {
+        Ok(()) => println!("RESULT verdict=full"),
+        Err(e) if capped => println!("RESULT verdict=prefix_only decode_failed={e}"),
+        Err(e) => return Err(e),
     }
     Ok(())
 }
