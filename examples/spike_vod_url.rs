@@ -77,7 +77,7 @@ fn run() -> Result<(), String> {
     let (identity, mut choice) = chosen.ok_or("nenhum cliente com mídia acessível")?;
     println!("RESULT resolved client={} itag={} mime={}", choice.client_name, choice.itag, choice.mime);
     let mut capped = false;
-    let decode = || -> Result<(), String> {
+    let mut decode = || -> Result<(), String> {
     let _com = unsafe { Com::init().map_err(hr)? };
     // 64 KiB ranges: long ranges get 403 from googlevideo at any offset (CI probes,
     // runs 50055037691/50055899730); small ranges at nonzero offsets stay 206.
