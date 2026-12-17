@@ -886,6 +886,8 @@ impl App {
                             }),
                             Request::ByTag(tag) => client.by_tag(tag),
                             Request::ByLanguage(language) => client.by_language(language),
+                            // Intercepted before this spawn; kept for exhaustiveness.
+                            Request::TrackSearch(_) => Vec::new(),
                         };
                         let _ = tx.send(Done::Fetch(request, result));
                         unsafe {
