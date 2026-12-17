@@ -10,8 +10,6 @@ use serde_json::Value;
 
 use crate::net;
 
-const VERSION: &str = "1.0";
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Manifest {
     pub id: String,
@@ -64,7 +62,7 @@ impl ResolvedStream {
 }
 
 fn format_rate(rate_hz: u32) -> String {
-    if rate_hz % 1000 == 0 {
+    if rate_hz.is_multiple_of(1000) {
         format!("{}", rate_hz / 1000)
     } else {
         format!("{:.1}", rate_hz as f64 / 1000.0)
@@ -420,7 +418,7 @@ fn title_parts(title: &str) -> TitleParts {
     let mut versions = Vec::new();
     let mut in_bracket = false;
     // Walk the raw title so bracket grouping survives normalization.
-    for chunk in title.split(|c| c == '(' || c == '[' || c == ')' || c == ']') {
+    for chunk in title.split(['(', '[', ')', ']']) {
         let in_b = in_bracket;
         for token in normalize(chunk).split_whitespace() {
             if (in_b && VERSION_WORDS.contains(&token)) || (!in_b && VERSION_WORDS.contains(&token)) {
@@ -438,7 +436,7 @@ fn title_parts(title: &str) -> TitleParts {
 
 fn artist_names(credit: &str) -> Vec<String> {
     let mut names = Vec::new();
-    for part in credit.split(|c| matches!(c, ',' | '&' | ';')) {
+    for part in credit.split([',', '&', ';']) {
         for piece in part.split(" feat. ").flat_map(|p| p.split(" ft. ")) {
             let name = normalize(piece);
             if !name.is_empty() && !names.contains(&name) {

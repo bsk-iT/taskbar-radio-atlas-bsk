@@ -189,7 +189,7 @@ impl StateStore {
 
     /// Register (or rename) an add-on service by its normalized base URL.
     pub fn add_addon(&self, url: &str, name: &str) -> Result<State, StateError> {
-        let url = crate::addons::normalize_base(url).ok_or_else(|| StateError::InvalidInput("invalid addon url"))?;
+        let url = crate::addons::normalize_base(url).ok_or(StateError::InvalidInput("invalid addon url"))?;
         let name: String = name.trim().chars().take(120).collect();
         self.update(|data| {
             let list = data.entry("addons").or_insert_with(|| json!([]));

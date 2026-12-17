@@ -906,7 +906,7 @@ fn try_addon_download(station: &Station, control: &Control) -> Option<std::path:
 unsafe fn play_vod(id: u64, station: &Station, control: &Control, events: &Sender<Command>) -> Result<(), String> {
     if let Some(path) = try_addon_download(station, control) {
         let result = play_vod_file(id, station, control, events, &path);
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path);
         return result;
     }
     // A client can mint a URL the CDN then refuses (403 by client/IP): walk mint+download pairs.
@@ -917,7 +917,7 @@ unsafe fn play_vod(id: u64, station: &Station, control: &Control, events: &Sende
             Ok(path) => {
                 *control.settings.source_label.lock().unwrap() = "YouTube Music".to_owned();
                 let result = play_vod_file(id, station, control, events, &path);
-                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(path);
                 return result;
             }
             Err(e) => errors.push(format!("{}: {e}", identity.name)),
@@ -1014,7 +1014,7 @@ fn download_ranges(
             if retries > 4 {
                 // Signed URLs hit a byte/session ceiling mid-file: mint a fresh one and resume.
                 if reresolves >= 6 {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(path);
                     return Err(format!("HTTP {}", response.status));
                 }
                 reresolves += 1;
@@ -1025,7 +1025,7 @@ fn download_ranges(
             thread::sleep(Duration::from_millis(200 << (retries - 1)));
         };
         if !matches!(response.status, 200 | 206) {
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path);
             return Err(format!("HTTP {}", response.status));
         }
         if total.is_none() {
