@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::model::Station;
 use crate::net;
 
 const MUSIC_BASE: &str = "https://music.youtube.com/youtubei/v1";
@@ -29,6 +30,22 @@ pub struct Track {
     pub artist: String,
     pub duration_secs: Option<u64>,
     pub thumb: String,
+}
+
+impl Track {
+    /// Queue slot in the radio player's station shape: `uuid`/`url` carry the video id, which
+    /// the player recognises as a VOD slot (see `is_video_id` there).
+    pub fn to_station(&self) -> Station {
+        Station {
+            uuid: self.video_id.clone(),
+            name: self.title.clone(),
+            url: self.video_id.clone(),
+            homepage: format!("https://music.youtube.com/watch?v={}", self.video_id),
+            favicon: self.thumb.clone(),
+            tags: self.artist.clone(),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -632,6 +649,22 @@ mod tests {
 
         let blocked = json!({ "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": "Sign in to confirm you're not a bot" } });
         assert_eq!(parse_direct_audio(&blocked, client).unwrap_err(), "Sign in to confirm you're not a bot");
+    }
+
+    #[test]
+    fn track_to_station_slot() {
+        let track = Track {
+            video_id: "dQw4w9WgXcQ".into(),
+            title: "Song".into(),
+            artist: "Singer".into(),
+            duration_secs: Some(213),
+            thumb: "https://img/x.jpg".into(),
+        };
+        let station = track.to_station();
+        assert_eq!(station.uuid, "dQw4w9WgXcQ");
+        assert_eq!(station.url, "dQw4w9WgXcQ");
+        assert_eq!(station.name, "Song");
+        assert_eq!(station.homepage, "https://music.youtube.com/watch?v=dQw4w9WgXcQ");
     }
 
     #[test]

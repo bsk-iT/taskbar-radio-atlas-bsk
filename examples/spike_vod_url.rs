@@ -1,0 +1,109 @@
+//! F9 spike (throwaway): can IMFSourceReader open the resolved googlevideo URL directly
+//! (no custom byte stream, no client headers) and seek inside it? This decides the VOD
+//! session transport in `player::play_vod`. Prints `RESULT`, exit 1 on first failure.
+//! Usage: `spike_vod_url [videoId]` (default: dQw4w9WgXcQ).
+
+use windows::core::{Error, Result, HSTRING, PCWSTR};
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+use taskbar_radio_atlas_bsk::yt::Client;
+
+fn hr(e: Error) -> String {
+    format!("{} (0x{:08X})", e.message().trim(), e.code().0 as u32)
+}
+
+struct Com;
+impl Com {
+    unsafe fn init() -> Result<Self> {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_LITE) {
+            CoUninitialize();
+            return Err(e);
+        }
+        Ok(Self)
+    }
+}
+impl Drop for Com {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+            CoUninitialize();
+        }
+    }
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let video_id = std::env::args().nth(1).unwrap_or_else(|| "dQw4w9WgXcQ".to_owned());
+    let choice = Client::new().resolve_stream(&video_id)?;
+    println!("RESULT resolved client={} itag={} mime={}", choice.client_name, choice.itag, choice.mime);
+    let _com = unsafe { Com::init().map_err(hr)? };
+    let wide = HSTRING::from(&choice.url);
+    let reader = unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).map_err(hr)? };
+    let (rate, channels) = unsafe {
+        let native = reader.GetNativeMediaType(0, 0).map_err(hr)?;
+        let rate = native.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).map_err(hr)?;
+        let channels = native.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).map_err(hr)?;
+        let out = MFCreateMediaType().map_err(hr)?;
+        out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(hr)?;
+        out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float).map_err(hr)?;
+        out.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate).map_err(hr)?;
+        out.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels).map_err(hr)?;
+        out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32).map_err(hr)?;
+        reader.SetCurrentMediaType(0, None, &out).map_err(hr)?;
+        (rate, channels)
+    };
+    let first = read_some(&reader, 20)?;
+    println!("RESULT decode_start rate={rate} channels={channels} bytes={} first_ts_s={:.3}", first.1, first.0 as f64 / 10_000_000.0);
+    if first.1 == 0 {
+        return Err("nenhum PCM decodificado da URL".into());
+    }
+    let position = windows::core::PROPVARIANT::from(300_000_000i64); // 30s in 100ns units
+    let format = windows::core::GUID::default();
+    unsafe {
+        reader.SetCurrentPosition(&format, &position).map_err(hr)?;
+    }
+    let _ = read_some(&reader, 1)?;
+    let fwd = read_some(&reader, 10)?;
+    let fwd_s = fwd.0 as f64 / 10_000_000.0;
+    println!("RESULT seek_forward first_ts_s={fwd_s:.3} bytes={}", fwd.1);
+    if fwd.1 == 0 || fwd_s < 29.0 {
+        return Err(format!("seek na URL não pousou (ts={fwd_s:.3})"));
+    }
+    Ok(())
+}
+
+fn read_some(reader: &IMFSourceReader, max: usize) -> Result<(i64, usize), String> {
+    let mut total = 0usize;
+    let mut first_ts = 0i64;
+    for i in 0..max {
+        let mut flags = 0u32;
+        let mut ts: i64 = 0;
+        let mut sample: Option<IMFSample> = None;
+        unsafe {
+            reader.ReadSample(0, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).map_err(hr)?;
+        }
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            break;
+        }
+        let Some(sample) = sample else { continue };
+        if i == 0 {
+            first_ts = ts;
+        }
+        let buffer = unsafe { sample.ConvertToContiguousBuffer().map_err(hr)? };
+        let mut len = 0u32;
+        unsafe {
+            buffer.Lock(std::ptr::null_mut(), None, Some(&mut len)).map_err(hr)?;
+            let _ = buffer.Unlock();
+        }
+        total += len as usize;
+    }
+    Ok((first_ts, total))
+}
