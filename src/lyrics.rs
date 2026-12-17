@@ -50,11 +50,8 @@ pub fn clean_title(title: &str) -> String {
 /// Credit before any "feat."/"ft." tail (feat. credits break title matching on purpose).
 pub fn clean_artist(artist: &str) -> String {
     let lower = artist.to_ascii_lowercase();
-    let end = [" feat.", " ft.", " featuring "]
-        .iter()
-        .filter_map(|needle| lower.find(needle))
-        .min()
-        .unwrap_or(artist.len());
+    let end =
+        [" feat.", " ft.", " featuring "].iter().filter_map(|needle| lower.find(needle)).min().unwrap_or(artist.len());
     artist[..end].trim().to_owned()
 }
 
@@ -226,11 +223,7 @@ fn get_json(url: &str) -> Option<Value> {
 }
 
 fn query(params: &[(&str, &str)]) -> String {
-    params
-        .iter()
-        .map(|(k, v)| format!("{k}={}", crate::api::encode(v)))
-        .collect::<Vec<_>>()
-        .join("&")
+    params.iter().map(|(k, v)| format!("{k}={}", crate::api::encode(v))).collect::<Vec<_>>().join("&")
 }
 
 fn from_lrclib(title: &str, artist: &str, duration_secs: Option<u64>) -> Option<LyricsHit> {
@@ -303,7 +296,8 @@ pub fn fetch_cached(artist: &str, title: &str, duration_secs: Option<u64>) -> Op
     if let Some(hit) = load_cache(&artist, &title) {
         return Some(hit);
     }
-    let hit = from_lrclib(&title, &artist, duration_secs).or_else(|| from_better_lyrics(&title, &artist, duration_secs));
+    let hit =
+        from_lrclib(&title, &artist, duration_secs).or_else(|| from_better_lyrics(&title, &artist, duration_secs));
     if let Some(hit) = &hit {
         save_cache(&artist, &title, hit);
     }
