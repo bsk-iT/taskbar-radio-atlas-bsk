@@ -74,6 +74,15 @@ fn yt_client() -> &'static taskbar_radio_atlas_bsk::yt::Client {
     &YT_CLIENT
 }
 
+/// Resume key for a playable slot URL (`pod:<url>` / `file:<path>`), None for live radio.
+fn progress_key(slot_url: &str) -> Option<String> {
+    if let Some(url) = slot_url.strip_prefix("pod:") {
+        Some(url.to_owned())
+    } else {
+        slot_url.strip_prefix("file:").map(str::to_owned)
+    }
+}
+
 fn epoch_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -86,6 +95,7 @@ enum Done {
     TrackSearch(Request, std::result::Result<Vec<taskbar_radio_atlas_bsk::yt::Track>, String>),
     Lyrics(String, Option<taskbar_radio_atlas_bsk::lyrics::LyricsHit>),
     PodcastFeed(std::result::Result<Vec<taskbar_radio_atlas_bsk::podcasts::Episode>, String>),
+    LocalFiles(std::result::Result<Vec<Station>, String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -563,6 +573,15 @@ pub fn copy_text(text: &str) -> bool {
     with_app(|app| unsafe { copy_to_clipboard(app.hwnd, text).is_ok() })
 }
 
+/// Open the panel on the local music folder surface (widget menu entry).
+pub fn show_local_files() {
+    show();
+    with_app(|app| {
+        app.open_local_files();
+        app.invalidate();
+    });
+}
+
 /// Open the panel on the podcast subscriptions surface (widget menu entry).
 pub fn show_podcasts() {
     show();
@@ -960,6 +979,17 @@ impl App {
                     self.player_error.clear();
                     if let Some(station) = stations.get(index) {
                         self.focus_station(station);
+                        if let Some(key) = progress_key(&station.url) {
+                            let hint = self
+                                .store
+                                .as_ref()
+                                .and_then(|s| s.load().ok())
+                                .and_then(|state| {
+                                    state.podcast_progress.iter().find(|p| p.url == key).map(|p| p.position_secs)
+                                })
+                                .unwrap_or(0);
+                            self.player.set_resume_hint(hint);
+                        }
                     }
                     self.player.play(stations, index);
                 }
@@ -1078,6 +1108,16 @@ impl App {
                     }
                     self.run_effects(effects);
                 }
+                Done::LocalFiles(result) => {
+                    match result {
+                        Ok(stations) => self.atlas.apply_local_files(stations),
+                        Err(e) => {
+                            crate::diag::event("catalog", &e);
+                            self.atlas.apply_local_files(Vec::new());
+                        }
+                    }
+                    self.invalidate();
+                }
                 Done::PodcastFeed(result) => {
                     match result {
                         Ok(episodes) => self.atlas.apply_podcast_feed(episodes),
@@ -1176,6 +1216,23 @@ impl App {
         self.store.as_ref().and_then(|s| s.load().ok()).map(|s| (s.reconnect, s.recording)).unwrap_or((false, false))
     }
 
+    fn open_local_files(&mut self) {
+        let effects = self.atlas.show_local_files();
+        self.run_effects(effects);
+        let dir = self.store.as_ref().and_then(|s| s.load().ok()).map(|state| state.music_dir).unwrap_or_default();
+        if dir.trim().is_empty() {
+            return;
+        }
+        let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
+        std::thread::spawn(move || {
+            let result = taskbar_radio_atlas_bsk::locals::scan_dir(std::path::Path::new(&dir));
+            let _ = tx.send(Done::LocalFiles(result));
+            unsafe {
+                let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
     fn open_podcasts(&mut self) {
         let subs = self.store.as_ref().and_then(|s| s.load().ok()).map(|state| state.podcasts).unwrap_or_default();
         let effects = self.atlas.show_podcasts(subs);
@@ -1185,9 +1242,9 @@ impl App {
     /// Persist the resume position when a podcast stops, pauses or errors out.
     fn track_podcast_progress(&mut self, status: &Status) {
         let Some(station) = status.station.as_ref() else { return };
-        let Some(url) = station.url.strip_prefix("pod:") else { return };
+        let Some(url) = progress_key(&station.url) else { return };
         if status.loaded && !status.paused {
-            self.last_podcast = Some((url.to_owned(), status.position_secs));
+            self.last_podcast = Some((url, status.position_secs));
             return;
         }
         if let Some((saved_url, position)) = self.last_podcast.take() {
@@ -1929,6 +1986,15 @@ impl App {
             }
             VK_RETURN => self.play_selected(),
             VK_SPACE => self.play_pause(),
+            VK_O => {
+                let effects = if self.atlas.mode() == Mode::LocalFiles {
+                    self.atlas.show_world(false)
+                } else {
+                    self.open_local_files();
+                    Vec::new()
+                };
+                self.run_effects(effects);
+            }
             VK_P => {
                 let effects = if matches!(self.atlas.mode(), Mode::Podcasts | Mode::PodcastEpisodes) {
                     self.atlas.show_world(false)

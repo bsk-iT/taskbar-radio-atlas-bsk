@@ -57,6 +57,7 @@ const CMD_EQ_FLAT: usize = 15;
 const CMD_EQ_BASS: usize = 16;
 const CMD_EQ_VOCAL: usize = 17;
 const CMD_PODCASTS: usize = 18;
+const CMD_LOCAL: usize = 19;
 
 static CONTROLLER: AtomicIsize = AtomicIsize::new(0);
 
@@ -719,6 +720,7 @@ unsafe fn show_menu(controller: HWND, point: Option<POINT>) {
     menu_item(menu, CMD_LYRICS, "Letra sincronizada", false);
     menu_item(menu, CMD_MIXES, "Mixes do histórico", false);
     menu_item(menu, CMD_PODCASTS, "Podcasts", false);
+    menu_item(menu, CMD_LOCAL, "Música local", false);
     menu_item(menu, CMD_EQ_FLAT, "EQ: plano", saved_eq() == "flat");
     menu_item(menu, CMD_EQ_BASS, "EQ: graves", saved_eq() == "bass");
     menu_item(menu, CMD_EQ_VOCAL, "EQ: vocal", saved_eq() == "vocal");
@@ -770,6 +772,7 @@ unsafe fn show_menu(controller: HWND, point: Option<POINT>) {
         CMD_LYRICS => window::show_lyrics(),
         CMD_MIXES => window::show_mixes(),
         CMD_PODCASTS => window::show_podcasts(),
+        CMD_LOCAL => window::show_local_files(),
         CMD_EQ_FLAT => apply_eq("flat", 0),
         CMD_EQ_BASS => apply_eq("bass", 1),
         CMD_EQ_VOCAL => apply_eq("vocal", 2),

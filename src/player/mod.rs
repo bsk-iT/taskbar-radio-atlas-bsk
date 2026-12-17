@@ -760,7 +760,14 @@ impl Engine {
             reconnecting: self.reconnect && self.attempts > 0 && self.session.is_none(),
             recording: self.settings.recording.load(Relaxed),
             position_secs: self.settings.position_secs.load(Relaxed),
-            duration_secs: if running { self.durations.get(self.position).copied().flatten() } else { None },
+            duration_secs: if running {
+                self.durations.get(self.position).copied().flatten().or_else(|| {
+                    let d = self.settings.duration_hint.load(Relaxed);
+                    (d > 0).then_some(d)
+                })
+            } else {
+                None
+            },
             source_label: self.settings.source_label.lock().unwrap().clone(),
         }
     }
@@ -771,7 +778,9 @@ fn run_session(id: u64, station: Station, control: Arc<Control>, events: Sender<
     // Releases the socket now, so the network thread ends even if it is blocked in a read.
     control.cancel.cancel();
     if !control.stopped() {
-        if result.is_ok() && (is_video_id(&station.url) || station.url.starts_with("pod:")) {
+        if result.is_ok()
+            && (is_video_id(&station.url) || station.url.starts_with("pod:") || station.url.starts_with("file:"))
+        {
             let _ = events.send(Command::TrackEnded(id));
         } else {
             let detail = result.err().unwrap_or_else(|| "stream ended".into());
@@ -808,6 +817,10 @@ unsafe fn play_station(id: u64, station: &Station, control: &Control, events: &S
     }
     if station.url.starts_with("pod:") {
         return play_podcast(id, station, control, events);
+    }
+    if let Some(path) = station.url.strip_prefix("file:") {
+        apply_resume_hint(control);
+        return play_vod_file(id, station, control, events, std::path::Path::new(path));
     }
     // Read per play, like the original reads state.json on each action.
     let allow_fake_ip = StateStore::new().and_then(|s| s.allow_fake_ip()).unwrap_or(false);
@@ -1099,14 +1112,19 @@ fn podcast_ext(url: &str) -> &'static str {
     "bin"
 }
 
-/// Podcast episode session: IMFSourceReader over the file URL directly, falling back to a
-/// full download when the host refuses MF's opener. A stored resume hint seeds the first seek.
-unsafe fn play_podcast(id: u64, station: &Station, control: &Control, events: &Sender<Command>) -> Result<(), String> {
-    let url = &station.url[4..];
+/// Move a stored resume hint into the seek queue (consumed by the session loop's seek handling).
+fn apply_resume_hint(control: &Control) {
     let hint = control.settings.resume_hint.swap(0, Relaxed);
     if hint > 0 {
         *control.settings.seek_request.lock().unwrap() = Some(hint);
     }
+}
+
+/// Podcast episode session: IMFSourceReader over the file URL directly, falling back to a
+/// full download when the host refuses MF's opener. A stored resume hint seeds the first seek.
+unsafe fn play_podcast(id: u64, station: &Station, control: &Control, events: &Sender<Command>) -> Result<(), String> {
+    let url = &station.url[4..];
+    apply_resume_hint(control);
     let wide = HSTRING::from(url);
     let direct = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None);
     match direct {
@@ -1149,6 +1167,22 @@ unsafe fn play_reader(
     events: &Sender<Command>,
     reader: IMFSourceReader,
 ) -> Result<(), String> {
+    // Probed duration feeds the seekbar when the queue slot does not know one (local files).
+    // Presentation attributes live on MF_SOURCE_READER_MEDIASOURCE; MF_PD_DURATION is
+    // VT_UI8 (21) hns units — read the COM union by layout (VT_I8 = 20 also accepted).
+    if let Ok(probe) = reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION) {
+        let hns = unsafe {
+            let base = &probe as *const windows::core::PROPVARIANT as *const u8;
+            match std::ptr::read_unaligned(base.cast::<u16>()) {
+                20 => std::ptr::read_unaligned(base.add(8).cast::<i64>()).max(0) as u64,
+                21 => std::ptr::read_unaligned(base.add(8).cast::<u64>()),
+                _ => 0,
+            }
+        };
+        if hns > 0 {
+            control.settings.duration_hint.store(hns / 10_000_000, Relaxed);
+        }
+    }
     let native = reader.GetNativeMediaType(0, 0).map_err(hr)?;
     let rate = native.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).map_err(hr)?;
     let channels = native.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).map_err(hr)?;

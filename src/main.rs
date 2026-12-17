@@ -34,6 +34,7 @@ const USAGE: &str = "usage:
   taskbar-radio-atlas-bsk --addons [add <url>|remove <url>]
   taskbar-radio-atlas-bsk --eq [flat|bass|vocal]
   taskbar-radio-atlas-bsk --podcasts [add <url>|remove <url>]
+  taskbar-radio-atlas-bsk --local-dir [path|off]
   taskbar-radio-atlas-bsk --state
   taskbar-radio-atlas-bsk --bench";
 
@@ -58,7 +59,7 @@ fn run(args: &[&str]) -> Result<(), String> {
     if args == ["--state"] {
         let state = StateStore::new().and_then(|store| store.load()).map_err(|e| e.to_string())?;
         println!(
-            "favorites: {}\nrecent: {}\nvolume: {}\noutput: {}\nallowFakeIp: {}\nreconnect: {}\nrecording: {}\nlistenbrainz: {}\nupdateChecked: {}\neq: {}\naddons: {}\npodcasts: {}",
+            "favorites: {}\nrecent: {}\nvolume: {}\noutput: {}\nallowFakeIp: {}\nreconnect: {}\nrecording: {}\nlistenbrainz: {}\nupdateChecked: {}\neq: {}\naddons: {}\npodcasts: {}\nmusicDir: {}",
             state.favorites.len(),
             state.recent.len(),
             state.volume,
@@ -70,7 +71,8 @@ fn run(args: &[&str]) -> Result<(), String> {
             if state.update_checked.is_empty() { "(never)" } else { &state.update_checked },
             state.eq_preset,
             state.addons.len(),
-            state.podcasts.len()
+            state.podcasts.len(),
+            if state.music_dir.is_empty() { "(unset)" } else { &state.music_dir }
         );
         return Ok(());
     }
@@ -150,6 +152,24 @@ fn run(args: &[&str]) -> Result<(), String> {
         ["--podcasts", "remove", url] => {
             StateStore::new().map_err(|e| e.to_string())?.remove_feed(url).map_err(|e| e.to_string())?;
             println!("feed removido: {url}");
+            return Ok(());
+        }
+        ["--local-dir"] => {
+            let state = StateStore::new().and_then(|s| s.load()).map_err(|e| e.to_string())?;
+            println!("musicDir: {}", if state.music_dir.is_empty() { "(unset)" } else { &state.music_dir });
+            return Ok(());
+        }
+        ["--local-dir", "off"] => {
+            StateStore::new().map_err(|e| e.to_string())?.set_music_dir("").map_err(|e| e.to_string())?;
+            println!("musicDir desligado");
+            return Ok(());
+        }
+        ["--local-dir", path] => {
+            if !std::path::Path::new(path).is_dir() {
+                return Err("pasta não encontrada".into());
+            }
+            StateStore::new().map_err(|e| e.to_string())?.set_music_dir(path).map_err(|e| e.to_string())?;
+            println!("musicDir: {path}");
             return Ok(());
         }
         ["--vote", uuid] => {

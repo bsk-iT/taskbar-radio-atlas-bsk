@@ -33,6 +33,8 @@ pub enum Mode {
     Podcasts,
     /// Episodes of one opened feed; rows are `pod:` episode slots.
     PodcastEpisodes,
+    /// Scanned local music folder; rows are `file:` slots.
+    LocalFiles,
 }
 
 /// A browse row: `tag:<name>` / `lang:<name>` uuid, display name carries the station count.
@@ -184,6 +186,7 @@ impl Atlas {
                 }
             }
             Mode::PodcastEpisodes => "Sem episódios neste feed.".into(),
+            Mode::LocalFiles => "Sem arquivos — defina a pasta com --local-dir <caminho>.".into(),
             Mode::Mixes => {
                 if self.mixes.is_empty() {
                     "Ouça algumas estações — os mixes nascem do histórico.".into()
@@ -571,6 +574,21 @@ impl Atlas {
         }
     }
 
+    /// Open the local-files surface (scan results arrive via `apply_local_files`).
+    pub fn show_local_files(&mut self) -> Vec<Effect> {
+        self.queued = None;
+        self.restore_playing_country();
+        self.fetch_error.clear();
+        self.set_list(Mode::LocalFiles, Vec::new(), false);
+        Vec::new()
+    }
+
+    pub fn apply_local_files(&mut self, stations: Vec<Station>) {
+        if self.mode() == Mode::LocalFiles {
+            self.set_list(Mode::LocalFiles, stations, false);
+        }
+    }
+
     pub fn browse_country(&mut self, code: &str, name: &str) -> Vec<Effect> {
         let code = code.to_ascii_uppercase();
         if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_uppercase()) {
@@ -949,6 +967,28 @@ mod tests {
     }
 
     #[test]
+    fn local_files_surface_plays_file_slots() {
+        let mut atlas = Atlas::new();
+        atlas.show_local_files();
+        assert_eq!(atlas.mode(), Mode::LocalFiles);
+        assert!(atlas.empty_text().contains("--local-dir"));
+        atlas.apply_local_files(vec![Station {
+            uuid: "C:/music/a.mp3".into(),
+            name: "a".into(),
+            url: "file:C:/music/a.mp3".into(),
+            ..Default::default()
+        }]);
+        assert_eq!(atlas.display().len(), 1);
+        match atlas.activate_selected() {
+            Some(Effect::Play(stations, index)) => {
+                assert_eq!(index, 0);
+                assert_eq!(stations[0].url, "file:C:/music/a.mp3");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn podcasts_surface_opens_feed_and_plays_episode() {
         let mut atlas = Atlas::new();
         atlas.show_podcasts(vec![crate::podcasts::FeedSub {
@@ -1091,6 +1131,7 @@ mod tests {
             eq_preset: "flat".into(),
             podcasts: Vec::new(),
             podcast_progress: Vec::new(),
+            music_dir: String::new(),
         });
         atlas.show_saved(Mode::Favorites);
         atlas.set_selection(Some(2), false);

@@ -4,6 +4,7 @@ pub mod addons;
 pub mod api;
 pub mod favicon;
 pub mod geo;
+pub mod locals;
 pub mod lyrics;
 pub mod model;
 pub mod net;
