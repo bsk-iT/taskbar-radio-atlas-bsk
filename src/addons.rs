@@ -308,8 +308,14 @@ const AUDIO_CODECS: [&str; 7] = ["flac", "alac", "wav", "pcm", "aac", "mp3", "op
 fn extract_number_before(text: &str, needle: &str) -> Option<f64> {
     let pos = text.find(needle)?;
     let before = &text[..pos];
-    let digits: String =
-        before.chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<String>().chars().rev().collect();
+    let digits: String = before
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
     digits.parse().ok()
 }
 
@@ -392,7 +398,9 @@ fn parse_stream(raw: &Value) -> Result<ResolvedStream, String> {
     let bits = number("bitDepth")
         .map(|n| n as u32)
         .filter(|b| (8..=32).contains(b))
-        .or_else(|| extract_number_before(&label, "-bit").or_else(|| extract_number_before(&label, " bit")).map(|n| n as u32))
+        .or_else(|| {
+            extract_number_before(&label, "-bit").or_else(|| extract_number_before(&label, " bit")).map(|n| n as u32)
+        })
         .filter(|b| (8..=32).contains(b));
     let sample_rate = number("sampleRate")
         .map(|n| if n < 1000.0 { (n * 1000.0) as u32 } else { n as u32 })
