@@ -77,7 +77,7 @@ fn run() -> Result<(), String> {
     let choice = chosen.ok_or("nenhum cliente com mídia acessível")?;
     println!("RESULT resolved client={} itag={} mime={}", choice.client_name, choice.itag, choice.mime);
     // Isolate transport × range-size: open/probe worked, get/1MiB got 403 on the same URL.
-    for (label, end) in [("open_small", 2047u64), ("open_big", 1_048_575), ("get_small", 2047), ("get_big", 1_048_575)] {
+    for (label, end) in [("get_8k", 8191u64), ("get_32k", 32767), ("get_64k", 65535), ("get_128k", 131071), ("get_256k", 262143), ("get_512k", 524287)] {
         let mut headers = choice.media_headers.clone();
         headers.push(("Range".to_owned(), format!("bytes=0-{end}")));
         let opts = net::Options {
