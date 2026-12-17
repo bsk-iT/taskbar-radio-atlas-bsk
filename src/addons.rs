@@ -90,7 +90,8 @@ pub fn normalize_base(raw: &str) -> Option<String> {
     } else {
         hostport.split(':').next().unwrap_or(hostport)
     };
-    if host == "localhost" || host == "::1" || host.starts_with("127.") {
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "localhost" || host_lower == "::1" || host_lower.starts_with("127.") {
         return None;
     }
     let scheme = "https";
@@ -555,6 +556,8 @@ mod tests {
         assert_eq!(normalize_base("http://127.0.0.1:8787"), None);
         assert_eq!(normalize_base("https://127.0.0.1:8787"), None);
         assert_eq!(normalize_base("https://localhost:8787"), None);
+        assert_eq!(normalize_base("https://LOCALHOST:8787"), None);
+        assert_eq!(normalize_base("https://[::1]:8787"), None);
         assert_eq!(normalize_base("http://addon.example"), None);
         assert_eq!(normalize_base("https://user:pw@addon.example"), None);
         assert_eq!(normalize_base("ftp://addon.example"), None);
