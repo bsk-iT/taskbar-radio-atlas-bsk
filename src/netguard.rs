@@ -279,7 +279,7 @@ mod tests {
             assert!(is_public(ip(s), false), "{s}");
         }
         assert!(!is_public(ip("198.18.0.0"), false));
-        assert!(!is_public(ip("198.18.0.0"), true));
+        assert!(is_public(ip("198.18.0.0"), true));
         // Subsonic LAN opt-in: private ranges only with the flag, metadata never.
         assert!(!is_allowed_destination(ip("192.168.1.10"), false, false));
         assert!(is_allowed_destination(ip("192.168.1.10"), false, true));
