@@ -56,30 +56,42 @@ fn probe(path: &str) {
         MFVideoFormat_RGB32,
     ];
     let mut accepted = None;
-    for (ci, subtype) in candidates.iter().enumerate() {
-        let created = unsafe { MFCreateMediaType() };
-        let Ok(out) = created else { continue };
-        unsafe {
-            let _ = out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
-            let _ = out.SetGUID(&MF_MT_SUBTYPE, subtype);
-            let _ = out.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64);
-            if ratio != 0 {
-                let _ = out.SetUINT64(&MF_MT_FRAME_RATE, ratio);
+    'outer: for (ci, subtype) in candidates.iter().enumerate() {
+        for &negative in &[true, false] {
+            for &with_size in &[true, false] {
+                let created = unsafe { MFCreateMediaType() };
+                let Ok(out) = created else { continue };
+                let stride = (width as i32) * 4 * if negative { -1 } else { 1 };
+                unsafe {
+                    let _ = out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+                    let _ = out.SetGUID(&MF_MT_SUBTYPE, subtype);
+                    let _ = out.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64);
+                    if ratio != 0 {
+                        let _ = out.SetUINT64(&MF_MT_FRAME_RATE, ratio);
+                    }
+                    let _ = out.SetUINT32(&MF_MT_INTERLACE_MODE, 2); // progressive
+                    let _ = out.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+                    let _ = out.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1);
+                    if with_size {
+                        let _ = out.SetUINT32(&MF_MT_SAMPLE_SIZE, width.saturating_mul(height).saturating_mul(4));
+                    }
+                    let _ = out.SetUINT32(&MF_MT_DEFAULT_STRIDE, stride as u32);
+                    let _ = out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1);
+                }
+                match unsafe { reader.SetCurrentMediaType(video, None, &out) } {
+                    Ok(()) => {
+                        println!(
+                            "VPROBE set_rgb32=OK candidate={ci} subtype={} neg={negative} size={with_size}",
+                            guid_short(subtype)
+                        );
+                        accepted = Some(ci);
+                        break 'outer;
+                    }
+                    Err(_e) => {
+                        println!("VPROBE try ci={ci} neg={negative} size={with_size} FAIL");
+                    }
+                }
             }
-            let _ = out.SetUINT32(&MF_MT_INTERLACE_MODE, 2); // progressive
-            let _ = out.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-            let _ = out.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1);
-            let _ = out.SetUINT32(&MF_MT_SAMPLE_SIZE, width.saturating_mul(height).saturating_mul(4));
-            let _ = out.SetUINT32(&MF_MT_DEFAULT_STRIDE, (-((width as i32) * 4)) as u32);
-            let _ = out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1);
-        }
-        match unsafe { reader.SetCurrentMediaType(video, None, &out) } {
-            Ok(()) => {
-                println!("VPROBE set_rgb32=OK candidate={ci} subtype={}", guid_short(subtype));
-                accepted = Some(ci);
-                break;
-            }
-            Err(e) => println!("VPROBE candidate={ci} subtype={} ERR {}", guid_short(subtype), hr(e)),
         }
     }
     if accepted.is_none() {
