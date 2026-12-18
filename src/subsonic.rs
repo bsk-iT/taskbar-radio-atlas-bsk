@@ -123,8 +123,8 @@ fn copy_blob(blob: &windows::Win32::Security::Cryptography::DATA_BLOB) -> Vec<u8
 }
 
 pub fn protect(secret: &[u8]) -> Result<Vec<u8>, String> {
-    use windows::Win32::Security::Cryptography::DATA_BLOB;
     use windows::Win32::Security::Cryptography::CryptProtectData;
+    use windows::Win32::Security::Cryptography::DATA_BLOB;
     let input = blob(secret);
     let entropy = blob(ENTROPY);
     let mut output = DATA_BLOB::default();
@@ -140,8 +140,8 @@ pub fn protect(secret: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn unprotect(protected: &[u8]) -> Result<Vec<u8>, String> {
-    use windows::Win32::Security::Cryptography::DATA_BLOB;
     use windows::Win32::Security::Cryptography::CryptUnprotectData;
+    use windows::Win32::Security::Cryptography::DATA_BLOB;
     let input = blob(protected);
     let entropy = blob(ENTROPY);
     let mut output = DATA_BLOB::default();
