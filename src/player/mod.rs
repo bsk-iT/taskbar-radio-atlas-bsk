@@ -1130,6 +1130,58 @@ fn download_ranges(
     use std::io::{Read, Seek, SeekFrom, Write};
     const CHUNK: u64 = 64 * 1024;
     const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    // Full GET first (yt-dlp's proven residential path): googlevideo 403s the many-request
+    // 64 KiB range pattern even from home IPs, but serves a single plain GET fine there.
+    // Any failure (403 on datacenter IPs included) falls through to the chunked path below.
+    {
+        let opts = net::Options {
+            connect_timeout: Duration::from_secs(10),
+            timeout: Duration::from_secs(600),
+            max_body: usize::MAX,
+            https_only,
+            allow_private,
+            headers: base_headers.to_vec(),
+            ..Default::default()
+        };
+        if let Ok(mut stream) = net::open(url.as_str(), &opts) {
+            if stream.status == 200 {
+                // None = no header (chunked ok); Some(None) = header present but garbage -> reject.
+                let expected: Option<Option<u64>> = stream
+                    .headers
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+                    .map(|(_, v)| v.trim().parse::<u64>().ok());
+                let full = (|| -> Result<u64, String> {
+                    let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+                    let mut written = 0u64;
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        let n = stream.reader.read(&mut buf).map_err(|e| e.to_string())?;
+                        if n == 0 {
+                            break;
+                        }
+                        file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                        written += n as u64;
+                        if written > MAX_BYTES {
+                            return Err("arquivo maior que 4 GiB".into());
+                        }
+                    }
+                    Ok(written)
+                })();
+                let length_ok = match expected {
+                    None => true,
+                    Some(Some(e)) => full.as_ref().is_ok_and(|w| *w == e),
+                    Some(None) => false,
+                };
+                match full {
+                    Ok(_) if length_ok => return Ok(()),
+                    _ => {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+        }
+    }
     let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     let mut offset = 0u64;
     let mut total: Option<u64> = None;
