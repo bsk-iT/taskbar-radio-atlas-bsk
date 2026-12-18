@@ -150,7 +150,7 @@ pub fn protect(secret: &[u8]) -> Result<Vec<u8>, String> {
     }
     let out = copy_blob(&output);
     unsafe {
-        let _ = windows::Win32::Foundation::LocalFree(Some(output.pb_data.cast()));
+        let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(output.pb_data.cast()));
     }
     Ok(out)
 }
@@ -174,7 +174,7 @@ pub fn unprotect(protected: &[u8]) -> Result<Vec<u8>, String> {
     }
     let out = copy_blob(&output);
     unsafe {
-        let _ = windows::Win32::Foundation::LocalFree(Some(output.pb_data.cast()));
+        let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(output.pb_data.cast()));
     }
     Ok(out)
 }
