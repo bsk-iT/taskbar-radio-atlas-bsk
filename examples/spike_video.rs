@@ -57,7 +57,8 @@ fn probe(path: &str) {
     ];
     let mut accepted = None;
     for (ci, subtype) in candidates.iter().enumerate() {
-        let Ok(out) = unsafe { MFCreateMediaType() } else { continue };
+        let created = unsafe { MFCreateMediaType() };
+        let Ok(out) = created else { continue };
         unsafe {
             let _ = out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
             let _ = out.SetGUID(&MF_MT_SUBTYPE, subtype);
