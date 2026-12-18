@@ -198,7 +198,7 @@ pub fn b64_encode(data: &[u8]) -> String {
 
 pub fn b64_decode(text: &str) -> Option<Vec<u8>> {
     // Canonical form only: length multiple of 4, alphabet chars, padding (≤2) only at the end.
-    if text.len() % 4 != 0 {
+    if !text.len().is_multiple_of(4) {
         return None;
     }
     let pad = text.bytes().rev().take_while(|&b| b == b'=').count();
@@ -211,7 +211,7 @@ pub fn b64_decode(text: &str) -> Option<Vec<u8>> {
         vals.push(B64.iter().position(|&x| x == c)? as u32);
     }
     let mut padded = vals.clone();
-    while padded.len() % 4 != 0 {
+    while !padded.len().is_multiple_of(4) {
         padded.push(0);
     }
     let mut out = Vec::new();
