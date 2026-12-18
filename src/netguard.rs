@@ -96,11 +96,11 @@ pub fn is_allowed_destination(ip: IpAddr, allow_fake_ip: bool, allow_private: bo
                 || a == 172 && (16..=31).contains(&b)
                 || a == 192 && b == 168
                 || a == 100 && (64..=127).contains(&b)
-                || is_public(ip, allow_fake_ip)
+                || is_public(IpAddr::V4(ip), allow_fake_ip)
         }
         IpAddr::V6(ip) => {
             let s = ip.segments();
-            s[0] & 0xfe00 == 0xfc00 || s[0] & 0xffc0 == 0xfe80 || is_public(ip, allow_fake_ip)
+            s[0] & 0xfe00 == 0xfc00 || s[0] & 0xffc0 == 0xfe80 || is_public(IpAddr::V6(ip), allow_fake_ip)
         }
     }
 }

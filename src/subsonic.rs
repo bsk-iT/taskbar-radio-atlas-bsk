@@ -111,47 +111,70 @@ fn md5(data: &[u8]) -> [u8; 16] {
 
 const ENTROPY: &[u8] = b"taskbar-radio-atlas-bsk-subsonic-v1";
 
-fn blob(data: &[u8]) -> windows::Win32::Security::DATA_BLOB {
-    windows::Win32::Security::DATA_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() }
+/// Local repr(C) mirror of the DPAPI DATA_BLOB (cbData + pbData): the windows crate's own type
+/// lives under a feature-gated module path we don't want to churn on, and the COM layout is
+/// stable. Cast to the functions' expected pointer type at the call sites.
+#[repr(C)]
+struct Blob {
+    cb_data: u32,
+    pb_data: *mut u8,
 }
 
-fn copy_blob(blob: &windows::Win32::Security::DATA_BLOB) -> Vec<u8> {
-    if blob.pbData.is_null() || blob.cbData == 0 {
+fn blob(data: &[u8]) -> Blob {
+    Blob { cb_data: data.len() as u32, pb_data: data.as_ptr().cast_mut() }
+}
+
+fn copy_blob(blob: &Blob) -> Vec<u8> {
+    if blob.pb_data.is_null() || blob.cb_data == 0 {
         return Vec::new();
     }
-    unsafe { std::slice::from_raw_parts(blob.pbData, blob.cbData as usize).to_vec() }
+    unsafe { std::slice::from_raw_parts(blob.pb_data, blob.cb_data as usize).to_vec() }
 }
 
 pub fn protect(secret: &[u8]) -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::CryptProtectData;
-    use windows::Win32::Security::DATA_BLOB;
     let input = blob(secret);
     let entropy = blob(ENTROPY);
-    let mut output = DATA_BLOB::default();
+    let mut output = Blob { cb_data: 0, pb_data: std::ptr::null_mut() };
     unsafe {
-        CryptProtectData(&input, None, Some(&entropy), None, None, 0, &mut output)
-            .map_err(|e| format!("DPAPI proteger falhou: {e}"))?;
+        CryptProtectData(
+            &input as *const Blob as *const _,
+            None,
+            Some(&entropy as *const Blob as *const _),
+            None,
+            None,
+            0,
+            &mut output as *mut Blob as *mut _,
+        )
+        .map_err(|e| format!("DPAPI proteger falhou: {e}"))?;
     }
     let out = copy_blob(&output);
     unsafe {
-        let _ = windows::Win32::Foundation::LocalFree(Some(output.pbData.cast()));
+        let _ = windows::Win32::Foundation::LocalFree(Some(output.pb_data.cast()));
     }
     Ok(out)
 }
 
 pub fn unprotect(protected: &[u8]) -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::CryptUnprotectData;
-    use windows::Win32::Security::DATA_BLOB;
     let input = blob(protected);
     let entropy = blob(ENTROPY);
-    let mut output = DATA_BLOB::default();
+    let mut output = Blob { cb_data: 0, pb_data: std::ptr::null_mut() };
     unsafe {
-        CryptUnprotectData(&input, None, Some(&entropy), None, None, 0, &mut output)
-            .map_err(|e| format!("DPAPI desproteger falhou: {e}"))?;
+        CryptUnprotectData(
+            &input as *const Blob as *const _,
+            None,
+            Some(&entropy as *const Blob as *const _),
+            None,
+            None,
+            0,
+            &mut output as *mut Blob as *mut _,
+        )
+        .map_err(|e| format!("DPAPI desproteger falhou: {e}"))?;
     }
     let out = copy_blob(&output);
     unsafe {
-        let _ = windows::Win32::Foundation::LocalFree(Some(output.pbData.cast()));
+        let _ = windows::Win32::Foundation::LocalFree(Some(output.pb_data.cast()));
     }
     Ok(out)
 }
