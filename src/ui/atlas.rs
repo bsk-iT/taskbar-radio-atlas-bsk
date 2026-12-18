@@ -166,9 +166,11 @@ impl Atlas {
             Mode::Recent => &self.recent,
             Mode::RadioFavorites
             | Mode::RadioRecent
-            | Mode::TrackFavorites | Mode::VideoFavorites | Mode::TrackRecent | Mode::VideoRecent | Mode::PodRecent => {
-                &self.filtered
-            }
+            | Mode::TrackFavorites
+            | Mode::VideoFavorites
+            | Mode::TrackRecent
+            | Mode::VideoRecent
+            | Mode::PodRecent => &self.filtered,
             _ => &self.results,
         }
     }
@@ -519,10 +521,7 @@ impl Atlas {
         if matches!(self.mode(), Mode::VideoFavorites | Mode::VideoRecent) {
             return self.search_videos(text);
         }
-        if matches!(
-            self.mode(),
-            Mode::Podcasts | Mode::PodcastEpisodes | Mode::PodRecent | Mode::PodcastSearch
-        ) {
+        if matches!(self.mode(), Mode::Podcasts | Mode::PodcastEpisodes | Mode::PodRecent | Mode::PodcastSearch) {
             return self.search_podcast_shows(text);
         }
         let (ok, mut effects) = self.preview_search(text);

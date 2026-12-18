@@ -2127,9 +2127,7 @@ impl App {
                     Some(TabAct::Trending) => self.atlas.show_trending(),
                     Some(TabAct::Tags) => self.atlas.show_tags(),
                     Some(TabAct::Languages) => self.atlas.show_languages(),
-                    Some(TabAct::Favorites) => {
-                        self.atlas.show_saved_kind(Mode::RadioFavorites, model::KIND_RADIO)
-                    }
+                    Some(TabAct::Favorites) => self.atlas.show_saved_kind(Mode::RadioFavorites, model::KIND_RADIO),
                     Some(TabAct::Recent) => self.atlas.show_saved_kind(Mode::RadioRecent, model::KIND_RADIO),
                     Some(TabAct::TrackSearch) => self.atlas.show_track_search(),
                     Some(TabAct::VideoSearch) => self.atlas.show_video_search(),
