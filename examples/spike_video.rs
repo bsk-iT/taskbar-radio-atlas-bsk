@@ -52,12 +52,13 @@ fn probe(path: &str) {
             return;
         }
     };
+    println!("VPROBE rgb32_guid={} video_major={}", guid_short(&MFVideoFormat_RGB32), guid_short(&MFMediaType_Video));
     // Minimal type: the reader's converter fills rates/sizes itself.
     unsafe {
         let _ = out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
         let _ = out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
         let _ = out.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64);
-        let _ = out.SetUINT32(&MF_MT_DEFAULT_STRIDE, width.saturating_mul(4));
+        let _ = out.SetINT32(&MF_MT_DEFAULT_STRIDE, -((width as i32) * 4));
         let _ = out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1);
     }
     match unsafe { reader.SetCurrentMediaType(video, None, &out) } {
