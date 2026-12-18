@@ -1,6 +1,6 @@
 [package]
 name = "taskbar-radio-atlas-bsk"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Live radio on a rotatable globe, opened from the Windows 11 taskbar"
 license = "MIT"
