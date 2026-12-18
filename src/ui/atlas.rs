@@ -35,6 +35,8 @@ pub enum Mode {
     PodcastEpisodes,
     /// Scanned local music folder; rows are `file:` slots.
     LocalFiles,
+    /// Subsonic library search results (F12); rows are `subsonic:<id>` slots.
+    SubsonicSearch,
 }
 
 /// A browse row: `tag:<name>` / `lang:<name>` uuid, display name carries the station count.
@@ -60,6 +62,7 @@ pub enum Request {
     ByTag(String),
     ByLanguage(String),
     TrackSearch(String),
+    SubsonicSearch(String),
 }
 
 impl Request {
@@ -84,6 +87,10 @@ pub enum Effect {
     FetchPodcast(String),
     /// Play `episodes[index]` with those episodes as the podcast queue.
     PlayPodcasts(Vec<crate::podcasts::Episode>, usize),
+    /// Search the configured Subsonic server.
+    FetchSubsonic(String),
+    /// Play `songs[index]` with those songs as the Subsonic queue.
+    PlaySubsonic(Vec<crate::subsonic::Song>, usize),
     /// Replace the search field's text.
     SearchText(String),
 }
@@ -120,6 +127,7 @@ pub struct Atlas {
     mixes: Vec<crate::model::Mix>,
     subs: Vec<crate::podcasts::FeedSub>,
     episodes: Vec<crate::podcasts::Episode>,
+    songs: Vec<crate::subsonic::Song>,
 }
 
 impl Atlas {
@@ -187,6 +195,13 @@ impl Atlas {
             }
             Mode::PodcastEpisodes => "Sem episódios neste feed.".into(),
             Mode::LocalFiles => "Sem arquivos — defina a pasta com --local-dir <caminho>.".into(),
+            Mode::SubsonicSearch => {
+                if self.search.trim().is_empty() {
+                    "Busque na sua biblioteca Subsonic.".into()
+                } else {
+                    "Nada encontrado no servidor.".into()
+                }
+            }
             Mode::Mixes => {
                 if self.mixes.is_empty() {
                     "Ouça algumas estações — os mixes nascem do histórico.".into()
@@ -338,6 +353,11 @@ impl Atlas {
             }
             return None;
         }
+        if self.mode() == Mode::SubsonicSearch {
+            let index = self.selected?;
+            self.songs.get(index)?;
+            return Some(Effect::PlaySubsonic(self.songs.clone(), index));
+        }
         if self.mode() == Mode::TrackSearch {
             let index = self.selected?;
             self.tracks.get(index)?;
@@ -403,6 +423,9 @@ impl Atlas {
 
     /// Remote search (after the 300 ms debounce, or Enter).
     pub fn search(&mut self, text: &str) -> Vec<Effect> {
+        if self.mode() == Mode::SubsonicSearch {
+            return self.search_subsonic(text);
+        }
         if self.mode() == Mode::TrackSearch {
             return self.search_tracks(text);
         }
@@ -589,6 +612,44 @@ impl Atlas {
         }
     }
 
+    /// Open the Subsonic search surface (results arrive via `apply_subsonic_results`).
+    pub fn show_subsonic(&mut self) -> Vec<Effect> {
+        self.queued = None;
+        self.restore_playing_country();
+        self.fetch_error.clear();
+        if self.mode() != Mode::SubsonicSearch {
+            self.set_list(Mode::SubsonicSearch, Vec::new(), false);
+        }
+        Vec::new()
+    }
+
+    pub fn search_subsonic(&mut self, text: &str) -> Vec<Effect> {
+        let query = text.trim().to_owned();
+        if query.is_empty() {
+            return self.show_subsonic();
+        }
+        self.search = text.to_owned();
+        self.fetch_error.clear();
+        if self.mode() != Mode::SubsonicSearch {
+            self.set_list(Mode::SubsonicSearch, Vec::new(), false);
+        }
+        self.start_fetch(Request::SubsonicSearch(query)).into_iter().collect()
+    }
+
+    pub fn apply_subsonic_results(&mut self, result: Result<Vec<crate::subsonic::Song>, String>) {
+        match result {
+            Ok(songs) => {
+                self.songs = songs.clone();
+                let rows = songs.iter().map(crate::subsonic::Song::to_station).collect();
+                self.set_list(Mode::SubsonicSearch, rows, false);
+            }
+            Err(e) => {
+                self.fetch_error = e;
+                self.set_list(Mode::SubsonicSearch, Vec::new(), false);
+            }
+        }
+    }
+
     pub fn browse_country(&mut self, code: &str, name: &str) -> Vec<Effect> {
         let code = code.to_ascii_uppercase();
         if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_uppercase()) {
@@ -694,6 +755,7 @@ impl Atlas {
             Request::Random(_) => self.mode() == Mode::Random && self.random_pending,
             Request::Search(text) => self.mode() == Mode::Search && self.search.trim() == text,
             Request::TrackSearch(text) => self.mode() == Mode::TrackSearch && self.search.trim() == text,
+            Request::SubsonicSearch(text) => self.mode() == Mode::SubsonicSearch && self.search.trim() == text,
             Request::Country(code) => self.mode() == Mode::Country && &self.browsed_country == code,
         }
     }
@@ -741,6 +803,7 @@ impl Atlas {
             }
             Request::Search(_) | Request::ByTag(_) | Request::ByLanguage(_) => self.set_list(Mode::Search, rows, true),
             Request::TrackSearch(_) => self.set_list(Mode::TrackSearch, rows, true),
+            Request::SubsonicSearch(_) => self.set_list(Mode::SubsonicSearch, rows, true),
             Request::Top => self.set_list(Mode::Trending, rows, true),
             Request::Tags => self.set_list(Mode::Tags, rows, true),
             Request::Languages => self.set_list(Mode::Languages, rows, true),
@@ -967,6 +1030,31 @@ mod tests {
     }
 
     #[test]
+    fn subsonic_search_plays_songs() {
+        let mut atlas = Atlas::new();
+        atlas.show_subsonic();
+        assert_eq!(atlas.mode(), Mode::SubsonicSearch);
+        let effects = atlas.search("a-ha");
+        assert_eq!(effects, vec![Effect::FetchSubsonic("a-ha".into())]);
+        let song = crate::subsonic::Song {
+            id: "s1".into(),
+            title: "Song".into(),
+            artist: "Singer".into(),
+            duration_secs: Some(213),
+            suffix: "flac".into(),
+        };
+        atlas.apply_subsonic_results(Ok(vec![song]));
+        assert_eq!(atlas.display()[0].url, "subsonic:s1");
+        match atlas.activate_selected() {
+            Some(Effect::PlaySubsonic(songs, index)) => {
+                assert_eq!(index, 0);
+                assert_eq!(songs[0].duration_secs, Some(213));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn local_files_surface_plays_file_slots() {
         let mut atlas = Atlas::new();
         atlas.show_local_files();
@@ -1132,6 +1220,8 @@ mod tests {
             podcasts: Vec::new(),
             podcast_progress: Vec::new(),
             music_dir: String::new(),
+            subsonic: None,
+            subsonic_secret: String::new(),
         });
         atlas.show_saved(Mode::Favorites);
         atlas.set_selection(Some(2), false);

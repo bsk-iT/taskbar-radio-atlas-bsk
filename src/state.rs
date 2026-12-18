@@ -82,6 +82,9 @@ pub struct State {
     pub podcast_progress: Vec<crate::podcasts::PodcastProgress>,
     /// Local music folder for the file scan (empty = unset).
     pub music_dir: String,
+    /// Configured Subsonic server (base + user; the secret stays DPAPI-protected, never plain).
+    pub subsonic: Option<crate::subsonic::Config>,
+    pub subsonic_secret: String,
 }
 
 pub struct StateStore {
@@ -301,6 +304,30 @@ impl StateStore {
         })
     }
 
+    pub fn set_subsonic(&self, config: &crate::subsonic::Config, secret_b64: &str) -> Result<State, StateError> {
+        if crate::subsonic::valid_base(&config.base).is_none()
+            || config.username.is_empty()
+            || config.username.len() > 200
+            || secret_b64.len() > 8_192
+            || crate::subsonic::b64_decode(secret_b64).is_none()
+        {
+            return Err(StateError::InvalidInput("invalid subsonic config"));
+        }
+        self.update(|data| {
+            data.insert("subsonic".into(), json!({ "base": config.base, "username": config.username }));
+            data.insert("subsonicSecret".into(), json!(secret_b64));
+            Ok(())
+        })
+    }
+
+    pub fn clear_subsonic(&self) -> Result<State, StateError> {
+        self.update(|data| {
+            data.remove("subsonic");
+            data.remove("subsonicSecret");
+            Ok(())
+        })
+    }
+
     pub fn set_music_dir(&self, dir: &str) -> Result<State, StateError> {
         let dir = dir.trim();
         if dir.len() > 1_000 || dir.bytes().any(|b| b < b' ' || b == 0x7f) {
@@ -462,6 +489,20 @@ impl StateStore {
             history: decode_history(&self.path, data.get("history"))?,
             podcasts,
             podcast_progress,
+            subsonic: match data.get("subsonic") {
+                None | Some(Value::Null) => None,
+                Some(obj) => {
+                    let base = obj.get("base").and_then(Value::as_str).unwrap_or("");
+                    let username = obj.get("username").and_then(Value::as_str).unwrap_or("");
+                    match crate::subsonic::valid_base(base) {
+                        Some(base) if !username.is_empty() && username.len() <= 200 => {
+                            Some(crate::subsonic::Config { base, username: username.to_owned() })
+                        }
+                        _ => return Err(self.invalid()),
+                    }
+                }
+            },
+            subsonic_secret: text("subsonicSecret")?,
             music_dir: {
                 let dir = text("musicDir")?;
                 if dir.len() > 1_000 || dir.bytes().any(|b| b < b' ' || b == 0x7f) {

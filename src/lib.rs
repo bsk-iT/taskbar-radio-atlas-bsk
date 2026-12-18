@@ -15,6 +15,7 @@ pub mod podcasts;
 pub mod scrobble;
 pub mod smtc;
 pub mod state;
+pub mod subsonic;
 pub mod ui;
 pub mod update;
 pub mod yt;

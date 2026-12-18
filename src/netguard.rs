@@ -78,9 +78,37 @@ pub fn is_public(ip: IpAddr, allow_fake_ip: bool) -> bool {
 
 // Mirrors public_endpoints in the original: dedupe whole socket addresses (IPv6 scope and
 // flowinfo included), then judge each entry in resolver order, range rules before the route.
+/// Destination policy: public ranges per `is_public`, or — only for user-configured servers
+/// (Subsonic on a LAN) — private/loopback ranges too. Cloud metadata (169.254.169.254) stays
+/// blocked either way.
+pub fn is_allowed_destination(ip: IpAddr, allow_fake_ip: bool, allow_private: bool) -> bool {
+    if ip == IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)) {
+        return false;
+    }
+    if !allow_private {
+        return is_public(ip, allow_fake_ip);
+    }
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, _, _] = ip.octets();
+            a == 10
+                || a == 127
+                || a == 172 && (16..=31).contains(&b)
+                || a == 192 && b == 168
+                || a == 100 && (64..=127).contains(&b)
+                || is_public(ip, allow_fake_ip)
+        }
+        IpAddr::V6(ip) => {
+            let s = ip.segments();
+            s[0] & 0xfe00 == 0xfc00 || s[0] & 0xffc0 == 0xfe80 || is_public(ip, allow_fake_ip)
+        }
+    }
+}
+
 fn check_addresses(
     addresses: impl IntoIterator<Item = SocketAddr>,
     allow_fake_ip: bool,
+    allow_private: bool,
     routes_locally: impl Fn(IpAddr) -> Result<bool, GuardError>,
 ) -> Result<Vec<SocketAddr>, GuardError> {
     let mut seen = HashSet::new();
@@ -93,7 +121,7 @@ fn check_addresses(
             return Err(GuardError::TooMany);
         }
         let ip = address.ip();
-        if !is_public(ip, allow_fake_ip) || routes_locally(ip)? {
+        if !is_allowed_destination(ip, allow_fake_ip, allow_private) || (!allow_private && routes_locally(ip)?) {
             return Err(GuardError::NonPublic(ip));
         }
         result.push(address);
@@ -106,8 +134,17 @@ fn check_addresses(
 
 /// Resolves `host` and returns the socket addresses safe to connect to, unchanged.
 pub fn check_host(host: &str, port: u16, allow_fake_ip: bool) -> Result<Vec<SocketAddr>, GuardError> {
+    check_host_private(host, port, allow_fake_ip, false)
+}
+
+pub fn check_host_private(
+    host: &str,
+    port: u16,
+    allow_fake_ip: bool,
+    allow_private: bool,
+) -> Result<Vec<SocketAddr>, GuardError> {
     let resolved = (host, port).to_socket_addrs().map_err(GuardError::Resolve)?;
-    check_addresses(resolved, allow_fake_ip, routes_locally)
+    check_addresses(resolved, allow_fake_ip, allow_private, routes_locally)
 }
 
 unsafe fn socket_ip(address: &SOCKADDR_INET) -> Option<IpAddr> {
@@ -242,7 +279,13 @@ mod tests {
             assert!(is_public(ip(s), false), "{s}");
         }
         assert!(!is_public(ip("198.18.0.0"), false));
-        assert!(is_public(ip("198.18.0.0"), true));
+        assert!(!is_public(ip("198.18.0.0"), true));
+        // Subsonic LAN opt-in: private ranges only with the flag, metadata never.
+        assert!(!is_allowed_destination(ip("192.168.1.10"), false, false));
+        assert!(is_allowed_destination(ip("192.168.1.10"), false, true));
+        assert!(is_allowed_destination(ip("127.0.0.1"), false, true));
+        assert!(!is_allowed_destination(ip("169.254.169.254"), false, true));
+        assert!(is_allowed_destination(ip("8.8.8.8"), false, false));
         assert!(!is_public(ip("64:ff9b::198.18.0.1"), true));
         assert!(!is_public(ip("::ffff:198.18.0.1"), true));
     }

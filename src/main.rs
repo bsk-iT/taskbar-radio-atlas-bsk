@@ -35,6 +35,7 @@ const USAGE: &str = "usage:
   taskbar-radio-atlas-bsk --eq [flat|bass|vocal]
   taskbar-radio-atlas-bsk --podcasts [add <url>|remove <url>]
   taskbar-radio-atlas-bsk --local-dir [path|off]
+  taskbar-radio-atlas-bsk --subsonic [add <base> <user> <password>|off]
   taskbar-radio-atlas-bsk --state
   taskbar-radio-atlas-bsk --bench";
 
@@ -59,7 +60,7 @@ fn run(args: &[&str]) -> Result<(), String> {
     if args == ["--state"] {
         let state = StateStore::new().and_then(|store| store.load()).map_err(|e| e.to_string())?;
         println!(
-            "favorites: {}\nrecent: {}\nvolume: {}\noutput: {}\nallowFakeIp: {}\nreconnect: {}\nrecording: {}\nlistenbrainz: {}\nupdateChecked: {}\neq: {}\naddons: {}\npodcasts: {}\nmusicDir: {}",
+            "favorites: {}\nrecent: {}\nvolume: {}\noutput: {}\nallowFakeIp: {}\nreconnect: {}\nrecording: {}\nlistenbrainz: {}\nupdateChecked: {}\neq: {}\naddons: {}\npodcasts: {}\nmusicDir: {}\nsubsonic: {}",
             state.favorites.len(),
             state.recent.len(),
             state.volume,
@@ -72,7 +73,8 @@ fn run(args: &[&str]) -> Result<(), String> {
             state.eq_preset,
             state.addons.len(),
             state.podcasts.len(),
-            if state.music_dir.is_empty() { "(unset)" } else { &state.music_dir }
+            if state.music_dir.is_empty() { "(unset)" } else { &state.music_dir },
+            state.subsonic.as_ref().map(|c| c.base.as_str()).unwrap_or("(unset)")
         );
         return Ok(());
     }
@@ -170,6 +172,30 @@ fn run(args: &[&str]) -> Result<(), String> {
             }
             StateStore::new().map_err(|e| e.to_string())?.set_music_dir(path).map_err(|e| e.to_string())?;
             println!("musicDir: {path}");
+            return Ok(());
+        }
+        ["--subsonic"] => {
+            let state = StateStore::new().and_then(|s| s.load()).map_err(|e| e.to_string())?;
+            match &state.subsonic {
+                Some(config) => println!("subsonic: {} {}\n(user: {})", config.base, "", config.username),
+                None => println!("subsonic: (unset)"),
+            }
+            return Ok(());
+        }
+        ["--subsonic", "off"] => {
+            StateStore::new().map_err(|e| e.to_string())?.clear_subsonic().map_err(|e| e.to_string())?;
+            println!("subsonic desligado");
+            return Ok(());
+        }
+        ["--subsonic", "add", base, user, password] => {
+            let store = StateStore::new().map_err(|e| e.to_string())?;
+            let base = taskbar_radio_atlas_bsk::subsonic::valid_base(base).ok_or_else(|| "URL do servidor inválida".to_string())?;
+            let config = taskbar_radio_atlas_bsk::subsonic::Config { base, username: user.to_string() };
+            let client = taskbar_radio_atlas_bsk::subsonic::Client::with_password(config.clone(), password.as_bytes());
+            client.ping()?;
+            let protected = taskbar_radio_atlas_bsk::subsonic::protect(password.as_bytes())?;
+            store.set_subsonic(&config, &taskbar_radio_atlas_bsk::subsonic::b64_encode(&protected)).map_err(|e| e.to_string())?;
+            println!("subsonic registrado: {} (usuário {user}) — a senha fica visível no histórico do shell", config.base);
             return Ok(());
         }
         ["--vote", uuid] => {

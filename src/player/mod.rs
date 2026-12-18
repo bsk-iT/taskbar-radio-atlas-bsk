@@ -88,6 +88,8 @@ enum Command {
     PlayPodcasts(Vec<crate::podcasts::Episode>, usize),
     SetResumeHint(u64),
     SetAddons(Vec<crate::state::AddonEntry>),
+    SetSubsonic(Option<(crate::subsonic::Config, Vec<u8>)>),
+    PlaySubsonic(Vec<crate::subsonic::Song>, usize),
     PlayTracks(Vec<crate::yt::Track>, usize),
     AppendTracks(u64, Vec<crate::yt::Track>),
     SeekSecs(u64),
@@ -145,6 +147,7 @@ struct Settings {
     position_secs: AtomicU64,
     seek_request: Mutex<Option<u64>>,
     addons: Mutex<Vec<crate::state::AddonEntry>>,
+    subsonic: Mutex<Option<(crate::subsonic::Config, Vec<u8>)>>,
     source_label: Mutex<String>,
     duration_hint: AtomicU64,
     eq_preset: AtomicU8,
@@ -225,6 +228,7 @@ impl Player {
             position_secs: AtomicU64::new(0),
             seek_request: Mutex::new(None),
             addons: Mutex::new(Vec::new()),
+            subsonic: Mutex::new(None),
             source_label: Mutex::new(String::new()),
             duration_hint: AtomicU64::new(0),
             eq_preset: AtomicU8::new(0),
@@ -330,6 +334,14 @@ impl Player {
     /// Lossless add-on services consulted before YouTube for VOD tracks (lookup order).
     pub fn set_addons(&self, addons: Vec<crate::state::AddonEntry>) {
         self.send(Command::SetAddons(addons));
+    }
+    /// Configured Subsonic server + DPAPI-protected secret blob for VOD resolution.
+    pub fn set_subsonic(&self, config: Option<(crate::subsonic::Config, Vec<u8>)>) {
+        self.send(Command::SetSubsonic(config));
+    }
+    /// Play Subsonic songs (second queue kind besides tracks/episodes).
+    pub fn play_subsonic(&self, songs: Vec<crate::subsonic::Song>, index: usize) {
+        self.send(Command::PlaySubsonic(songs, index));
     }
     /// EQ preset by id (0 flat, 1 bass, 2 vocal); applied live to the running stream.
     pub fn set_eq_preset(&self, preset: u8) {
@@ -522,6 +534,16 @@ impl Engine {
                 }
             }
             Command::SetAddons(addons) => *self.settings.addons.lock().unwrap() = addons,
+            Command::SetSubsonic(config) => *self.settings.subsonic.lock().unwrap() = config,
+            Command::PlaySubsonic(songs, index) => {
+                if !songs.is_empty() {
+                    self.durations = songs.iter().map(|s| s.duration_secs).collect();
+                    self.queue = songs.iter().map(crate::subsonic::Song::to_station).collect();
+                    self.position = index.min(self.queue.len() - 1);
+                    self.reset_retry();
+                    self.start();
+                }
+            }
             Command::SetEq(preset) => self.settings.eq_preset.store(preset.min(2), Relaxed),
             Command::SetResumeHint(secs) => self.settings.resume_hint.store(secs, Relaxed),
             Command::PlayPodcasts(episodes, index) => {
@@ -779,7 +801,10 @@ fn run_session(id: u64, station: Station, control: Arc<Control>, events: Sender<
     control.cancel.cancel();
     if !control.stopped() {
         if result.is_ok()
-            && (is_video_id(&station.url) || station.url.starts_with("pod:") || station.url.starts_with("file:"))
+            && (is_video_id(&station.url)
+                || station.url.starts_with("pod:")
+                || station.url.starts_with("file:")
+                || station.url.starts_with("subsonic:"))
         {
             let _ = events.send(Command::TrackEnded(id));
         } else {
@@ -821,6 +846,9 @@ unsafe fn play_station(id: u64, station: &Station, control: &Control, events: &S
     if let Some(path) = station.url.strip_prefix("file:") {
         apply_resume_hint(control);
         return play_vod_file(id, station, control, events, std::path::Path::new(path));
+    }
+    if station.url.starts_with("subsonic:") {
+        return play_subsonic(id, station, control, events);
     }
     // Read per play, like the original reads state.json on each action.
     let allow_fake_ip = StateStore::new().and_then(|s| s.allow_fake_ip()).unwrap_or(false);
@@ -1120,6 +1148,28 @@ fn apply_resume_hint(control: &Control) {
     }
 }
 
+/// Subsonic song session: mint the stream URL with the configured server, download it in
+/// bounded ranges (LAN servers may be plain http), then decode the finite temp file.
+unsafe fn play_subsonic(id: u64, station: &Station, control: &Control, events: &Sender<Command>) -> Result<(), String> {
+    let Some((config, secret)) = control.settings.subsonic.lock().unwrap().clone() else {
+        return Err("Subsonic não configurado".into());
+    };
+    let client = crate::subsonic::Client::new(config, &secret)?;
+    apply_resume_hint(control);
+    let url = client.stream_url(&station.uuid);
+    let stem = format!(
+        "subsonic-{}",
+        station.uuid.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(48).collect::<String>()
+    );
+    let ext = if station.codec.is_empty() { "bin" } else { station.codec.as_str() };
+    let song_id = station.uuid.clone();
+    let path = download_url_temp(&url, &[], &stem, ext, move || Ok(client.stream_url(&song_id)))?;
+    *control.settings.source_label.lock().unwrap() = "Subsonic".to_owned();
+    let result = play_vod_file(id, station, control, events, &path);
+    let _ = std::fs::remove_file(path);
+    result
+}
+
 /// Podcast episode session: IMFSourceReader over the file URL directly, falling back to a
 /// full download when the host refuses MF's opener. A stored resume hint seeds the first seek.
 unsafe fn play_podcast(id: u64, station: &Station, control: &Control, events: &Sender<Command>) -> Result<(), String> {
@@ -1365,6 +1415,7 @@ mod tests {
                 position_secs: AtomicU64::new(0),
                 seek_request: Mutex::new(None),
                 addons: Mutex::new(Vec::new()),
+                subsonic: Mutex::new(None),
                 source_label: Mutex::new(String::new()),
                 duration_hint: AtomicU64::new(0),
                 eq_preset: AtomicU8::new(0),
