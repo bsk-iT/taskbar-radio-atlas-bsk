@@ -2996,7 +2996,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 TIMER_SEARCH => {
                     let _ = KillTimer(hwnd, TIMER_SEARCH);
                     // Leaving search (tabs, random, a country) cancels the pending debounce.
-                    if app.atlas.mode() == Mode::Search {
+                    if matches!(app.atlas.mode(), Mode::Search | Mode::TrackSearch | Mode::SubsonicSearch) {
                         let text = app.edit_text();
                         let effects = app.atlas.search(&text);
                         app.run_effects(effects);

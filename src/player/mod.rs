@@ -1066,6 +1066,7 @@ fn download_ranges(
     let mut offset = 0u64;
     let mut total: Option<u64> = None;
     let mut reresolves = 0u32;
+    let mut short_before = false;
     'chunks: loop {
         // First range stays small: an end past EOF earns a 403 from googlevideo. Its
         // Content-Range teaches the total size, and later ranges are clamped to it.
@@ -1142,6 +1143,7 @@ fn download_ranges(
             break 'chunks;
         }
         let mut remaining = end - offset;
+        let before = offset;
         let mut buf = [0u8; 16 * 1024];
         while remaining > 0 {
             let take = remaining.min(buf.len() as u64) as usize;
@@ -1157,7 +1159,17 @@ fn download_ranges(
             let _ = std::fs::remove_file(path);
             return Err("arquivo maior que 4 GiB".into());
         }
-        if remaining > 0 || total.is_some_and(|t| offset >= t) {
+        if offset == before {
+            // Zero progress: EOF only when the previous chunk already short-read (server at
+            // end of file without Content-Range); a first zero-progress 206 is a truncated body.
+            if short_before {
+                break 'chunks;
+            }
+            let _ = std::fs::remove_file(path);
+            return Err("resposta curta do servidor".into());
+        }
+        short_before = remaining > 0;
+        if total.is_some_and(|t| offset >= t) {
             break 'chunks;
         }
     }
