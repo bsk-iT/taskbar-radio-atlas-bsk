@@ -60,6 +60,24 @@ unsafe fn read_native(reader: &IMFSourceReader, index: u32) -> Result<Option<(i6
     }
 }
 
+unsafe fn negotiate(mft: &IMFTransform) -> Result<IMFMediaType, String> {
+    let wanted = [fourcc(b"NV12"), fourcc(b"IYUV"), fourcc(b"YUY2")];
+    let mut index = 0;
+    while let Ok(t) = mft.GetOutputAvailableType(0, index) {
+        let st = t.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default();
+        println!("VPROBE out_type[{index}]={st:?}");
+        if wanted.contains(&st) {
+            mft.SetOutputType(0, &t, 0).map_err(hr)?;
+            return Ok(t);
+        }
+        index += 1;
+        if index > 16 {
+            break;
+        }
+    }
+    Err("no NV12/IYUV/YUY2 output".into())
+}
+
 fn probe(path: &str) {
     let wide = HSTRING::from(path);
     let reader = match unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None) } {
@@ -93,28 +111,8 @@ fn probe(path: &str) {
         println!("VPROBE set_input=ERR {}", hr(e));
         return;
     }
-    // Negotiate an uncompressed planar output we can convert ourselves (NV12 first).
-    let wanted = [fourcc(b"NV12"), fourcc(b"IYUV"), fourcc(b"YUY2")];
-    let mut chosen: Option<IMFMediaType> = None;
-    let mut index = 0;
-    while let Ok(t) = unsafe { mft.GetOutputAvailableType(0, index) } {
-        let st = unsafe { t.GetGUID(&MF_MT_SUBTYPE) }.unwrap_or_default();
-        println!("VPROBE out_type[{index}]={st:?}");
-        if wanted.contains(&st) {
-            chosen = Some(t);
-            break;
-        }
-        index += 1;
-        if index > 16 {
-            break;
-        }
-    }
-    let Some(out_type) = chosen else {
-        println!("VPROBE negotiate=ERR no NV12/IYUV/YUY2 output");
-        return;
-    };
-    if let Err(e) = unsafe { mft.SetOutputType(0, &out_type, 0) } {
-        println!("VPROBE set_output=ERR {}", hr(e));
+    if let Err(e) = unsafe { negotiate(&mft) } {
+        println!("VPROBE negotiate=ERR {e}");
         return;
     }
     unsafe {
@@ -172,8 +170,12 @@ fn probe(path: &str) {
                 Ok(()) => {}
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    println!("VPROBE stream_change (renegotiate not in spike)");
-                    return;
+                    println!("VPROBE stream_change renegotiating");
+                    if let Err(e2) = negotiate(&mft) {
+                        println!("VPROBE renegotiate=ERR {e2}");
+                        return;
+                    }
+                    continue;
                 }
                 Err(e) => {
                     println!("VPROBE process_output=ERR {} frames={frames}", hr(e));
