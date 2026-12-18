@@ -52,18 +52,11 @@ fn probe(path: &str) {
             return;
         }
     };
+    // Minimal type: the reader's converter fills rates/sizes itself.
     unsafe {
         let _ = out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
         let _ = out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
         let _ = out.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64);
-        let ratio = unsafe { native.GetUINT64(&MF_MT_FRAME_RATE) }.unwrap_or(0);
-        if ratio != 0 {
-            let _ = out.SetUINT64(&MF_MT_FRAME_RATE, ratio);
-        }
-        let _ = out.SetUINT32(&MF_MT_INTERLACE_MODE, 2); // progressive
-        let _ = out.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-        let _ = out.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1);
-        let _ = out.SetUINT32(&MF_MT_SAMPLE_SIZE, width.saturating_mul(height).saturating_mul(4));
         let _ = out.SetUINT32(&MF_MT_DEFAULT_STRIDE, width.saturating_mul(4));
         let _ = out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1);
     }
