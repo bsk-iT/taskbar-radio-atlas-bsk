@@ -305,7 +305,10 @@ mod tests {
         ));
         // A public address that routes to this machine is rejected like the original's route check.
         let local = |ip: IpAddr| Ok(ip == "8.8.4.4".parse::<IpAddr>().unwrap());
-        assert!(matches!(check_addresses([at("8.8.8.8"), at("8.8.4.4")], false, false, local), Err(GuardError::NonPublic(_))));
+        assert!(matches!(
+            check_addresses([at("8.8.8.8"), at("8.8.4.4")], false, false, local),
+            Err(GuardError::NonPublic(_))
+        ));
         let scoped: SocketAddr = "[2606:4700:4700::1111%7]:443".parse().unwrap();
         assert_eq!(check_addresses([scoped], false, false, remote).unwrap(), vec![scoped]);
     }
