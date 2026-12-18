@@ -87,8 +87,6 @@ pub enum Effect {
     FetchPodcast(String),
     /// Play `episodes[index]` with those episodes as the podcast queue.
     PlayPodcasts(Vec<crate::podcasts::Episode>, usize),
-    /// Search the configured Subsonic server.
-    FetchSubsonic(String),
     /// Play `songs[index]` with those songs as the Subsonic queue.
     PlaySubsonic(Vec<crate::subsonic::Song>, usize),
     /// Replace the search field's text.
@@ -636,7 +634,11 @@ impl Atlas {
         self.start_fetch(Request::SubsonicSearch(query)).into_iter().collect()
     }
 
-    pub fn apply_subsonic_results(&mut self, result: Result<Vec<crate::subsonic::Song>, String>) {
+    pub fn apply_subsonic_results(&mut self, request: Request, result: Result<Vec<crate::subsonic::Song>, String>) {
+        self.fetching = None;
+        if !self.still_wanted(&request) {
+            return;
+        }
         match result {
             Ok(songs) => {
                 self.songs = songs.clone();
@@ -1035,7 +1037,7 @@ mod tests {
         atlas.show_subsonic();
         assert_eq!(atlas.mode(), Mode::SubsonicSearch);
         let effects = atlas.search("a-ha");
-        assert_eq!(effects, vec![Effect::FetchSubsonic("a-ha".into())]);
+        assert_eq!(effects, vec![Effect::Fetch(Request::SubsonicSearch("a-ha".into()))]);
         let song = crate::subsonic::Song {
             id: "s1".into(),
             title: "Song".into(),
@@ -1043,7 +1045,7 @@ mod tests {
             duration_secs: Some(213),
             suffix: "flac".into(),
         };
-        atlas.apply_subsonic_results(Ok(vec![song]));
+        atlas.apply_subsonic_results(Request::SubsonicSearch("a-ha".into()), Ok(vec![song]));
         assert_eq!(atlas.display()[0].url, "subsonic:s1");
         match atlas.activate_selected() {
             Some(Effect::PlaySubsonic(songs, index)) => {

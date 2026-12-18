@@ -107,7 +107,7 @@ enum Done {
     Lyrics(String, Option<taskbar_radio_atlas_bsk::lyrics::LyricsHit>),
     PodcastFeed(std::result::Result<Vec<taskbar_radio_atlas_bsk::podcasts::Episode>, String>),
     LocalFiles(std::result::Result<Vec<Station>, String>),
-    SubsonicSearch(std::result::Result<Vec<taskbar_radio_atlas_bsk::subsonic::Song>, String>),
+    SubsonicSearch(Request, std::result::Result<Vec<taskbar_radio_atlas_bsk::subsonic::Song>, String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -958,6 +958,22 @@ impl App {
         for effect in effects {
             match effect {
                 Effect::Fetch(request) => {
+                    if let Request::SubsonicSearch(_) = &request {
+                        let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
+                        std::thread::spawn(move || {
+                            let result = match &request {
+                                Request::SubsonicSearch(text) => {
+                                    subsonic_client().and_then(|client| client.search(text, 50))
+                                }
+                                _ => unreachable!(),
+                            };
+                            let _ = tx.send(Done::SubsonicSearch(request, result));
+                            unsafe {
+                                let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
+                            }
+                        });
+                        continue;
+                    }
                     if let Request::TrackSearch(_) = &request {
                         let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
                         std::thread::spawn(move || {
@@ -992,6 +1008,7 @@ impl App {
                             Request::ByLanguage(language) => client.by_language(language),
                             // Intercepted before this spawn; kept for exhaustiveness.
                             Request::TrackSearch(_) => Ok(Vec::new()),
+                            Request::SubsonicSearch(_) => Ok(Vec::new()),
                         };
                         let _ = tx.send(Done::Fetch(request, result));
                         unsafe {
@@ -1026,16 +1043,6 @@ impl App {
                     std::thread::spawn(move || {
                         let result = taskbar_radio_atlas_bsk::podcasts::fetch_feed(&url).map(|feed| feed.episodes);
                         let _ = tx.send(Done::PodcastFeed(result));
-                        unsafe {
-                            let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
-                        }
-                    });
-                }
-                Effect::FetchSubsonic(query) => {
-                    let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
-                    std::thread::spawn(move || {
-                        let result = subsonic_client().and_then(|client| client.search(&query, 50));
-                        let _ = tx.send(Done::SubsonicSearch(result));
                         unsafe {
                             let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
                         }
@@ -1157,11 +1164,11 @@ impl App {
                     }
                     self.run_effects(effects);
                 }
-                Done::SubsonicSearch(result) => {
+                Done::SubsonicSearch(request, result) => {
                     if let Err(e) = &result {
                         crate::diag::event("catalog", e);
                     }
-                    self.atlas.apply_subsonic_results(result);
+                    self.atlas.apply_subsonic_results(request, result);
                     self.invalidate();
                 }
                 Done::LocalFiles(result) => {
