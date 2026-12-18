@@ -171,7 +171,7 @@ fn probe(path: &str) {
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     println!("VPROBE stream_change renegotiating");
-                    if let Err(e2) = negotiate(&mft) {
+                    if let Err(e2) = unsafe { negotiate(&mft) } {
                         println!("VPROBE renegotiate=ERR {e2}");
                         return;
                     }
