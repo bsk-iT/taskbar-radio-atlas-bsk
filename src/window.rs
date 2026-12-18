@@ -1020,7 +1020,7 @@ impl App {
                 }
                 Effect::Play(stations, index) => {
                     self.player_error.clear();
-                self.err_expanded = false;
+                    self.err_expanded = false;
                     if let Some(station) = stations.get(index) {
                         self.focus_station(station);
                         if let Some(key) = progress_key(&station.url) {
@@ -1039,7 +1039,7 @@ impl App {
                 }
                 Effect::PlayTracks(tracks, index) => {
                     self.player_error.clear();
-                self.err_expanded = false;
+                    self.err_expanded = false;
                     self.player.play_tracks(tracks, index);
                 }
                 Effect::FetchPodcast(url) => {
@@ -1054,7 +1054,7 @@ impl App {
                 }
                 Effect::PlaySubsonic(songs, index) => {
                     self.player_error.clear();
-                self.err_expanded = false;
+                    self.err_expanded = false;
                     if let Some(song) = songs.get(index) {
                         let hint = self
                             .store
@@ -1070,7 +1070,7 @@ impl App {
                 }
                 Effect::PlayPodcasts(episodes, index) => {
                     self.player_error.clear();
-                self.err_expanded = false;
+                    self.err_expanded = false;
                     if let Some(episode) = episodes.get(index) {
                         let hint = self
                             .store
@@ -1560,7 +1560,7 @@ impl App {
             self.stop();
         } else if s.running {
             self.player_error.clear();
-                self.err_expanded = false;
+            self.err_expanded = false;
             self.player.toggle();
         } else if !self.atlas.recent.is_empty() {
             // The original's "resume": the last station heard, with the history as the queue.
@@ -1621,7 +1621,7 @@ impl App {
     fn play_pause(&mut self) {
         if self.status.running {
             self.player_error.clear();
-                self.err_expanded = false;
+            self.err_expanded = false;
             self.player.toggle();
         } else {
             self.play_selected();
@@ -1631,7 +1631,7 @@ impl App {
     fn stop(&mut self) {
         self.atlas.stop_requested();
         self.player_error.clear();
-                self.err_expanded = false;
+        self.err_expanded = false;
         self.player.stop();
     }
 
@@ -1834,7 +1834,11 @@ impl App {
         let playing_uuid = self.status.station.as_ref().map_or("", |s| s.uuid.as_str());
         for (rect, hit, enabled) in [
             (Rect { x: text_x, w: track_w, ..l.track }, Hit::Track, self.track_visible()),
-            (Rect { x: text_x, w: l.status.right() - text_x, ..l.status }, Hit::Track, !self.player_error.is_empty() || !self.status.error.is_empty()),
+            (
+                Rect { x: text_x, w: l.status.right() - text_x, ..l.status },
+                Hit::Track,
+                !self.player_error.is_empty() || !self.status.error.is_empty(),
+            ),
             (l.playing_favorite, Hit::PlayingFavorite, self.status.running && !playing_uuid.is_empty()),
             (l.previous, Hit::Previous, true),
             (l.play, Hit::PlayPause, true),
@@ -2762,11 +2766,7 @@ impl App {
     /// Expanded error overlay above the player: full message + technical detail, wrapped.
     fn paint_error_detail(&self, c: &Canvas, l: &Layout) {
         let t = &self.theme;
-        let title = if !self.player_error.is_empty() {
-            self.player_error.clone()
-        } else {
-            self.status.error.clone()
-        };
+        let title = if !self.player_error.is_empty() { self.player_error.clone() } else { self.status.error.clone() };
         let width = l.player.w - 2.0 * layout::MD - 16.0;
         let mut lines = self.wrap_lines(&title, width);
         if !self.status.error_detail.is_empty() {
