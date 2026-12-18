@@ -2781,7 +2781,10 @@ impl App {
             // Stage per mode: live video frames / album cover / podcast image, clipped to the stage.
             c.fill(l.map, t.map_background(), 1.0);
             unsafe {
-                target.PushAxisAlignedClip(&d2d(l.map));
+                target.PushAxisAlignedClip(
+                    &d2d(l.map),
+                    windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
             }
             let painted = if self.ui_mode == UiMode::Video {
                 let frame = self.status.video_frame.clone();
