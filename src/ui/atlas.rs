@@ -443,7 +443,7 @@ impl Atlas {
     /// Saved list of one slot kind (per-mode Favoritos/Recentes tabs, F13).
     pub fn show_saved_kind(&mut self, mode: Mode, kind: u8) -> Vec<Effect> {
         let recent = matches!(mode, Mode::TrackRecent | Mode::VideoRecent | Mode::PodRecent);
-        let mut effects = self.leave_search();
+        let effects = self.leave_search();
         self.local_error.clear();
         let source = if recent { self.recent.clone() } else { self.favorites.clone() };
         self.filtered = source.into_iter().filter(|s| model::slot_kind(&s.uuid) == kind).collect();
@@ -1343,6 +1343,7 @@ mod tests {
             podcasts: Vec::new(),
             podcast_progress: Vec::new(),
             music_dir: String::new(),
+            ui_mode: 0,
             subsonic: None,
             subsonic_secret: String::new(),
         });
