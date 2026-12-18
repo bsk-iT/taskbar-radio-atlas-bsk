@@ -64,6 +64,8 @@ fn probe(path: &str) {
         let _ = out.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
         let _ = out.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1);
         let _ = out.SetUINT32(&MF_MT_SAMPLE_SIZE, width.saturating_mul(height).saturating_mul(4));
+        let _ = out.SetUINT32(&MF_MT_DEFAULT_STRIDE, width.saturating_mul(4));
+        let _ = out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1);
     }
     match unsafe { reader.SetCurrentMediaType(video, None, &out) } {
         Ok(()) => println!("VPROBE set_rgb32=OK {width}x{height}"),
