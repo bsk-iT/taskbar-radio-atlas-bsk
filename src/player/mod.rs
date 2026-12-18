@@ -1360,7 +1360,8 @@ unsafe fn find_video_decoder(subtype: GUID) -> Result<IMFTransform, String> {
         return Err("sem decodificador de vídeo neste Windows".into());
     }
     let items = std::slice::from_raw_parts_mut(list, count as usize);
-    let result = items[0].as_ref().map_or(Err("codec de vídeo não encontrado".to_owned()), |a| a.ActivateObject().map_err(hr));
+    let result =
+        items[0].as_ref().map_or(Err("codec de vídeo não encontrado".to_owned()), |a| a.ActivateObject().map_err(hr));
     for item in items {
         drop(item.take());
     }
@@ -1387,10 +1388,8 @@ unsafe fn negotiate_video(mft: &IMFTransform) -> Result<(Planar, u32, u32, usize
             index += 1;
             continue;
         }
-        let stride_y = t
-            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-            .map(|v| (v as i32).unsigned_abs() as usize)
-            .unwrap_or(w as usize);
+        let stride_y =
+            t.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| (v as i32).unsigned_abs() as usize).unwrap_or(w as usize);
         mft.SetOutputType(0, &t, 0).map_err(hr)?;
         let stride_c = match planar {
             Planar::Nv12 => stride_y,
@@ -1541,7 +1540,9 @@ impl VideoPipe {
                 std::slice::from_raw_parts(data, len as usize).to_vec()
             };
             let _ = buffer.Unlock();
-            if let Some(bgra) = planar_to_bgra(&bytes, self.width, self.height, self.planar, self.stride_y, self.stride_c) {
+            if let Some(bgra) =
+                planar_to_bgra(&bytes, self.width, self.height, self.planar, self.stride_y, self.stride_c)
+            {
                 *latest = Some((ts, Arc::new(VideoFrame { width: self.width, height: self.height, bgra })));
             }
         }
@@ -1671,11 +1672,7 @@ unsafe fn play_reader(
     out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32).map_err(hr)?;
     reader.SetCurrentMediaType(0, None, &out).map_err(hr)?;
     // F13 video stage: in Vídeos mode, decode the video stream alongside the audio.
-    let mut video_pipe = if control.settings.prefer_video.load(Relaxed) {
-        setup_video(&reader)
-    } else {
-        None
-    };
+    let mut video_pipe = if control.settings.prefer_video.load(Relaxed) { setup_video(&reader) } else { None };
     let format = Format { rate, channels, bits: 16, float: false };
     let mut speaker =
         Speaker { control, output: None, epoch: 0, checked: Instant::now(), eq: eq::EqChain::flat(), eq_id: 0 };
