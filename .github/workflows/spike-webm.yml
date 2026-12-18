@@ -25,7 +25,7 @@ jobs:
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-dist
           $bin = (Get-ChildItem ffmpeg-dist -Recurse -Filter ffmpeg.exe | Select-Object -First 1).Directory.FullName
           echo "$bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-          & ffmpeg -version | Select-Object -First 1
+          & "$bin\ffmpeg.exe" -version | Select-Object -First 1
       - name: Generate complete test files
         run: |
           ffmpeg -y -f lavfi -i sine=frequency=440:duration=3 -c:a libopus test.webm
