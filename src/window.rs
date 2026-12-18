@@ -944,13 +944,9 @@ impl App {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        let tabs: Vec<f32> = self
-            .tab_defs()
-            .iter()
-            .map(|(label, _)| self.fonts.measure(label, &self.fonts.caption))
-            .collect();
-        let modes: Vec<f32> =
-            MODE_LABELS.iter().map(|t| self.fonts.measure(t, &self.fonts.caption_bold)).collect();
+        let tabs: Vec<f32> =
+            self.tab_defs().iter().map(|(label, _)| self.fonts.measure(label, &self.fonts.caption)).collect();
+        let modes: Vec<f32> = MODE_LABELS.iter().map(|t| self.fonts.measure(t, &self.fonts.caption_bold)).collect();
         let title_w = self.logo_rows.first().map_or(0.0, |r| r.len() as f32 * layout::LOGO_PIXEL);
         let count = self.fonts.measure(&self.signal_text(), &self.fonts.caption);
         self.layout = Layout::new(w, h, &tabs, count, self.track_visible(), &modes, title_w);
@@ -2073,26 +2069,16 @@ impl App {
                     Some(TabAct::TrackSearch) => self.atlas.show_track_search(),
                     Some(TabAct::VideoSearch) => self.atlas.show_video_search(),
                     Some(TabAct::Lyrics) => self.atlas.show_lyrics(),
-                    Some(TabAct::TrackFavorites) => {
-                        self.atlas.show_saved_kind(Mode::TrackFavorites, model::KIND_TRACK)
-                    }
-                    Some(TabAct::TrackRecent) => {
-                        self.atlas.show_saved_kind(Mode::TrackRecent, model::KIND_TRACK)
-                    }
-                    Some(TabAct::VideoFavorites) => {
-                        self.atlas.show_saved_kind(Mode::VideoFavorites, model::KIND_VIDEO)
-                    }
-                    Some(TabAct::VideoRecent) => {
-                        self.atlas.show_saved_kind(Mode::VideoRecent, model::KIND_VIDEO)
-                    }
+                    Some(TabAct::TrackFavorites) => self.atlas.show_saved_kind(Mode::TrackFavorites, model::KIND_TRACK),
+                    Some(TabAct::TrackRecent) => self.atlas.show_saved_kind(Mode::TrackRecent, model::KIND_TRACK),
+                    Some(TabAct::VideoFavorites) => self.atlas.show_saved_kind(Mode::VideoFavorites, model::KIND_VIDEO),
+                    Some(TabAct::VideoRecent) => self.atlas.show_saved_kind(Mode::VideoRecent, model::KIND_VIDEO),
                     Some(TabAct::Podcasts) => {
                         let subs = self.podcast_subs();
                         self.atlas.show_podcasts(subs)
                     }
                     Some(TabAct::Episodes) => self.atlas.show_episodes(),
-                    Some(TabAct::PodRecent) => {
-                        self.atlas.show_saved_kind(Mode::PodRecent, model::KIND_PODCAST)
-                    }
+                    Some(TabAct::PodRecent) => self.atlas.show_saved_kind(Mode::PodRecent, model::KIND_PODCAST),
                     None => Vec::new(),
                 };
                 self.scroll = 0.0;
@@ -2382,10 +2368,7 @@ impl App {
         }
         let text = self.edit_text();
         if matches!(self.ui_mode, UiMode::Music | UiMode::Video | UiMode::Podcast)
-            || matches!(
-                self.atlas.mode(),
-                Mode::TrackSearch | Mode::VideoSearch | Mode::SubsonicSearch
-            )
+            || matches!(self.atlas.mode(), Mode::TrackSearch | Mode::VideoSearch | Mode::SubsonicSearch)
         {
             // No local preview for remote searches: debounced remote fetch only.
             unsafe {

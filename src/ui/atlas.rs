@@ -151,11 +151,9 @@ impl Atlas {
         match self.mode() {
             Mode::Favorites => &self.favorites,
             Mode::Recent => &self.recent,
-            Mode::TrackFavorites
-            | Mode::VideoFavorites
-            | Mode::TrackRecent
-            | Mode::VideoRecent
-            | Mode::PodRecent => &self.filtered,
+            Mode::TrackFavorites | Mode::VideoFavorites | Mode::TrackRecent | Mode::VideoRecent | Mode::PodRecent => {
+                &self.filtered
+            }
             _ => &self.results,
         }
     }
@@ -448,8 +446,7 @@ impl Atlas {
         let mut effects = self.leave_search();
         self.local_error.clear();
         let source = if recent { self.recent.clone() } else { self.favorites.clone() };
-        self.filtered =
-            source.into_iter().filter(|s| model::slot_kind(&s.uuid) == kind).collect();
+        self.filtered = source.into_iter().filter(|s| model::slot_kind(&s.uuid) == kind).collect();
         self.mode = Some(mode);
         self.random_pending = false;
         self.selected = (!self.filtered.is_empty()).then_some(0);
