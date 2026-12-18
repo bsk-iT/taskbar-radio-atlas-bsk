@@ -1144,7 +1144,10 @@ fn download_ranges(
         let mut remaining = end - offset;
         let mut buf = [0u8; 16 * 1024];
         while remaining > 0 {
-            let n = stream.reader.read(&mut buf[..(remaining.min(buf.len() as u64)) as usize]).map_err(|e| e.to_string())?;
+            let n = stream
+                .reader
+                .read(&mut buf[..(remaining.min(buf.len() as u64)) as usize])
+                .map_err(|e| e.to_string())?;
             if n == 0 {
                 break;
             }
