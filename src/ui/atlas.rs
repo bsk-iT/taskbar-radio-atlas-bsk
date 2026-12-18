@@ -634,7 +634,11 @@ impl Atlas {
         self.start_fetch(Request::SubsonicSearch(query)).into_iter().collect()
     }
 
-    pub fn apply_subsonic_results(&mut self, request: Request, result: Result<Vec<crate::subsonic::Song>, String>) -> Vec<Effect> {
+    pub fn apply_subsonic_results(
+        &mut self,
+        request: Request,
+        result: Result<Vec<crate::subsonic::Song>, String>,
+    ) -> Vec<Effect> {
         self.fetching = None;
         if !self.still_wanted(&request) {
             return Vec::new();

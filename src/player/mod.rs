@@ -1194,7 +1194,8 @@ unsafe fn play_podcast(id: u64, station: &Station, control: &Control, events: &S
                     .take(48)
                     .collect::<String>()
             );
-            let path = download_url_temp(url, &[], &stem, podcast_ext(url), false, false, || Err("sem re-resolve".into()))?;
+            let path =
+                download_url_temp(url, &[], &stem, podcast_ext(url), false, false, || Err("sem re-resolve".into()))?;
             let result = play_vod_file(id, station, control, events, &path);
             let _ = std::fs::remove_file(path);
             result
