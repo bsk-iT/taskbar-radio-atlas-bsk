@@ -3091,17 +3091,17 @@ impl App {
         if self.video_frame_key != key || self.video_bitmap.is_none() {
             self.video_bitmap = Some(unsafe {
                 target.CreateBitmap(
-                D2D_SIZE_U { width: frame.width, height: frame.height },
-                Some(frame.bgra.as_ptr().cast()),
-                frame.width * 4,
-                &D2D1_BITMAP_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    D2D_SIZE_U { width: frame.width, height: frame.height },
+                    Some(frame.bgra.as_ptr().cast()),
+                    frame.width * 4,
+                    &D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
                     },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                },
                 )
             }?);
             self.video_frame_key = key;
