@@ -5,7 +5,7 @@
 
 use std::mem::ManuallyDrop;
 
-use windows::core::{Error, GUID, HSTRING, PCWSTR, PROPVARIANT};
+use windows::core::{Error, GUID, HSTRING, PCWSTR};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 
@@ -144,13 +144,9 @@ fn probe(path: &str) {
     }
     let mut frames = 0u32;
     let mut total_bytes = 0u32;
-    let mut read_any = false;
     loop {
         let sample = match unsafe { read_native(&reader, video) } {
-            Ok(Some((_ts, s))) => {
-                read_any = true;
-                s
-            }
+            Ok(Some((_ts, s))) => s,
             Ok(None) => break,
             Err(e) => {
                 println!("VPROBE read_native=ERR {e}");
@@ -170,8 +166,8 @@ fn probe(path: &str) {
             }
             let mut status = 0u32;
             let result = unsafe { mft.ProcessOutput(0, std::slice::from_mut(&mut out), &mut status) };
-            let produced = ManuallyDrop::take(&mut out.pSample);
-            drop(ManuallyDrop::take(&mut out.pEvents));
+            let produced = unsafe { ManuallyDrop::take(&mut out.pSample) };
+            drop(unsafe { ManuallyDrop::take(&mut out.pEvents) });
             match result {
                 Ok(()) => {}
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
@@ -204,7 +200,7 @@ fn probe(path: &str) {
                 break;
             }
         }
-        if frames >= 5 || !read_any {
+        if frames >= 5 {
             break;
         }
     }
