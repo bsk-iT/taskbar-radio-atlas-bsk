@@ -2,7 +2,7 @@
 //! video stream, negotiate RGB32 output and deliver decoded frames (plus seek)?
 //! Usage: spike_video <file> — CI feeds an ffmpeg-generated test.mp4 (testsrc + sine).
 
-use windows::core::{Error, HSTRING, PCWSTR, PROPVARIANT};
+use windows::core::{Error, GUID, HSTRING, PCWSTR, PROPVARIANT};
 use windows::Win32::Media::MediaFoundation::*;
 
 fn hr(e: Error) -> String {
@@ -23,12 +23,12 @@ fn probe(path: &str) {
         }
     };
     println!("VPROBE file={path} open=OK");
-    for index in [0u32, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_FIRST_AUDIO_STREAM] {
+    for index in [0u32, MF_SOURCE_READER_FIRST_VIDEO_STREAM.0, MF_SOURCE_READER_FIRST_AUDIO_STREAM.0] {
         match unsafe { reader.GetNativeMediaType(index, 0) } {
             Ok(mt) => {
                 let major = unsafe { mt.GetGUID(&MF_MT_MAJOR_TYPE) }.unwrap_or_default();
                 let subtype = unsafe { mt.GetGUID(&MF_MT_SUBTYPE) }.unwrap_or_default();
-                let w = unsafe { MFGetAttributeUINT64(Some(mt.clone()), &MF_MT_FRAME_SIZE, 0) }.unwrap_or(0);
+                let w = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(0);
                 println!(
                     "VPROBE stream={index} major={} subtype={} frame64={:016X}",
                     guid_short(&major),
@@ -39,10 +39,10 @@ fn probe(path: &str) {
             Err(e) => println!("VPROBE stream={index} native=ERR {}", hr(e)),
         }
     }
-    let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM;
+    let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0;
     let native = unsafe { reader.GetNativeMediaType(video, 0) };
     let Ok(native) = native else { return };
-    let frame64 = unsafe { MFGetAttributeUINT64(Some(native.clone()), &MF_MT_FRAME_SIZE, 0) }.unwrap_or(0);
+    let frame64 = unsafe { native.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(0);
     let width = (frame64 >> 32) as u32;
     let height = (frame64 & 0xFFFF_FFFF) as u32;
     let out = match unsafe { MFCreateMediaType() } {
