@@ -30,14 +30,21 @@ pub struct Track {
     pub artist: String,
     pub duration_secs: Option<u64>,
     pub thumb: String,
+    /// Slot kind for favorites/history identity (`model::KIND_*`); playback always uses `url`.
+    pub kind: u8,
 }
 
 impl Track {
-    /// Queue slot in the radio player's station shape: `uuid`/`url` carry the video id, which
-    /// the player recognises as a VOD slot (see `is_video_id` there).
+    /// Queue slot in the radio player's station shape: `uuid` carries the kind prefix
+    /// (`vid:`/`pod:`/plain) so saved lists stay per-mode, while `url` keeps the bare
+    /// video id the player recognises as a VOD slot (see `is_video_id` there).
     pub fn to_station(&self) -> Station {
         Station {
-            uuid: self.video_id.clone(),
+            uuid: match self.kind {
+                crate::model::KIND_VIDEO => format!("vid:{}", self.video_id),
+                crate::model::KIND_PODCAST => format!("pod:{}", self.video_id),
+                _ => self.video_id.clone(),
+            },
             name: self.title.clone(),
             url: self.video_id.clone(),
             homepage: format!("https://music.youtube.com/watch?v={}", self.video_id),
@@ -638,6 +645,7 @@ pub fn parse_show_episodes(response: &Value) -> Vec<Track> {
             artist,
             duration_secs: duration,
             thumb: thumb_url(item),
+            kind: crate::model::KIND_PODCAST,
         })
     }
     fn walk(value: &Value, fallback: &str, out: &mut Vec<Track>) {
@@ -717,7 +725,14 @@ fn track_from_list_item(item: &Value) -> Option<Track> {
             _ => artist_parts.push(part),
         }
     }
-    Some(Track { video_id, title, artist: artist_parts.join(" · "), duration_secs: duration, thumb: thumb_url(item) })
+    Some(Track {
+        video_id,
+        title,
+        artist: artist_parts.join(" · "),
+        duration_secs: duration,
+        thumb: thumb_url(item),
+        kind: crate::model::KIND_TRACK,
+    })
 }
 
 /// Tracks from a watch-next response (playlist panel rows).
@@ -739,6 +754,7 @@ pub fn parse_next_tracks(response: &Value) -> Vec<Track> {
                             artist,
                             duration_secs: parse_duration(&length),
                             thumb: thumb_url(target),
+                            kind: crate::model::KIND_TRACK,
                         });
                     }
                     return;
@@ -1019,6 +1035,7 @@ mod tests {
             artist: "Singer".into(),
             duration_secs: Some(213),
             thumb: "https://img/x.jpg".into(),
+            kind: crate::model::KIND_TRACK,
         };
         let station = track.to_station();
         assert_eq!(station.uuid, "dQw4w9WgXcQ");

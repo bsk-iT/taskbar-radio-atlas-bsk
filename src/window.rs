@@ -1624,7 +1624,16 @@ impl App {
         }
         self.atlas.fetch_error.clear();
         if self.atlas.world.is_empty() {
-            let effects = self.atlas.show_world(true);
+            // Restore the remembered UI mode's surface, not always the radio catalog (F13 fix).
+            let effects = match self.ui_mode {
+                UiMode::Radio => self.atlas.show_world(true),
+                UiMode::Music => self.atlas.show_track_search(),
+                UiMode::Video => self.atlas.show_video_search(),
+                UiMode::Podcast => {
+                    let subs = self.podcast_subs();
+                    self.atlas.show_podcasts(subs)
+                }
+            };
             self.scroll = 0.0;
             self.run_effects(effects);
         }
@@ -2051,8 +2060,8 @@ impl App {
                 Mode::Trending => 1,
                 Mode::Tags => 2,
                 Mode::Languages => 3,
-                Mode::Favorites => 4,
-                Mode::Recent => 5,
+                Mode::RadioFavorites | Mode::Favorites => 4,
+                Mode::RadioRecent | Mode::Recent => 5,
                 _ => 0,
             },
             UiMode::Music => match self.atlas.mode() {
@@ -2118,8 +2127,10 @@ impl App {
                     Some(TabAct::Trending) => self.atlas.show_trending(),
                     Some(TabAct::Tags) => self.atlas.show_tags(),
                     Some(TabAct::Languages) => self.atlas.show_languages(),
-                    Some(TabAct::Favorites) => self.atlas.show_saved(Mode::Favorites),
-                    Some(TabAct::Recent) => self.atlas.show_saved(Mode::Recent),
+                    Some(TabAct::Favorites) => {
+                        self.atlas.show_saved_kind(Mode::RadioFavorites, model::KIND_RADIO)
+                    }
+                    Some(TabAct::Recent) => self.atlas.show_saved_kind(Mode::RadioRecent, model::KIND_RADIO),
                     Some(TabAct::TrackSearch) => self.atlas.show_track_search(),
                     Some(TabAct::VideoSearch) => self.atlas.show_video_search(),
                     Some(TabAct::Lyrics) => self.atlas.show_lyrics(),

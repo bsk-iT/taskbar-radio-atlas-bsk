@@ -1006,35 +1006,47 @@ fn try_addon_download(station: &Station, control: &Control) -> Option<std::path:
     None
 }
 
-/// VOD session: add-on lossless first, then the YouTube client walk; decode via SourceReader.
+/// VOD session: in Vídeos mode the muxed MP4 first (any failure falls through to audio:
+/// add-on lossless, then the YouTube client walk); decode via SourceReader.
 unsafe fn play_vod(id: u64, station: &Station, control: &Control, events: &Sender<Command>) -> Result<(), String> {
-    if let Some(path) = try_addon_download(station, control) {
-        let result = play_vod_file(id, station, control, events, &path);
-        let _ = std::fs::remove_file(path);
-        return result;
-    }
-    // F13 Vídeos mode: muxed MP4 first (audio+video in one file); any failure falls to audio.
+    let mut errors = Vec::new();
     if control.settings.prefer_video.load(Relaxed) {
         let client = crate::yt::Client::new();
         for identity in &crate::yt::PLAYER_CLIENTS {
-            if let Ok(path) = download_video_temp(&client, identity, &station.url, &station.uuid) {
-                *control.settings.source_label.lock().unwrap() = "YouTube".to_owned();
-                let result = play_vod_file(id, station, control, events, &path);
-                let _ = std::fs::remove_file(path);
-                return result;
+            match download_video_temp(&client, identity, &station.url, &station.uuid) {
+                Ok(path) => {
+                    *control.settings.source_label.lock().unwrap() = "YouTube".to_owned();
+                    let result = play_vod_file(id, station, control, events, &path);
+                    let _ = std::fs::remove_file(path);
+                    if result.is_ok() {
+                        return result;
+                    }
+                    errors.push(format!("{}: {}", identity.name, result.unwrap_err()));
+                }
+                Err(e) => errors.push(format!("{}: {e}", identity.name)),
             }
         }
     }
+    if let Some(path) = try_addon_download(station, control) {
+        let result = play_vod_file(id, station, control, events, &path);
+        let _ = std::fs::remove_file(path);
+        if result.is_ok() {
+            return result;
+        }
+        errors.push(format!("add-on: {}", result.unwrap_err()));
+    }
     // A client can mint a URL the CDN then refuses (403 by client/IP): walk mint+download pairs.
     let client = crate::yt::Client::new();
-    let mut errors = Vec::new();
     for identity in &crate::yt::PLAYER_CLIENTS {
         match download_stream_temp(&client, identity, &station.url, &station.uuid) {
             Ok(path) => {
                 *control.settings.source_label.lock().unwrap() = "YouTube Music".to_owned();
                 let result = play_vod_file(id, station, control, events, &path);
                 let _ = std::fs::remove_file(path);
-                return result;
+                if result.is_ok() {
+                    return result;
+                }
+                errors.push(format!("{}: {}", identity.name, result.unwrap_err()));
             }
             Err(e) => errors.push(format!("{}: {e}", identity.name)),
         }
@@ -2024,6 +2036,7 @@ mod tests {
             artist: "Artist".into(),
             duration_secs: Some(secs),
             thumb: String::new(),
+            kind: model::KIND_TRACK,
         }
     }
 

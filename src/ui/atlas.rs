@@ -40,9 +40,11 @@ pub enum Mode {
     /// YouTube video search results; rows mirror `tracks` with `vid:` uuids (F13).
     VideoSearch,
     /// Favorites filtered to one slot kind (F13); rows live in `filtered`.
+    RadioFavorites,
     TrackFavorites,
     VideoFavorites,
     /// Recent plays filtered to one slot kind (F13); rows live in `filtered`.
+    RadioRecent,
     TrackRecent,
     VideoRecent,
     PodRecent,
@@ -162,7 +164,9 @@ impl Atlas {
         match self.mode() {
             Mode::Favorites => &self.favorites,
             Mode::Recent => &self.recent,
-            Mode::TrackFavorites | Mode::VideoFavorites | Mode::TrackRecent | Mode::VideoRecent | Mode::PodRecent => {
+            Mode::RadioFavorites
+            | Mode::RadioRecent
+            | Mode::TrackFavorites | Mode::VideoFavorites | Mode::TrackRecent | Mode::VideoRecent | Mode::PodRecent => {
                 &self.filtered
             }
             _ => &self.results,
@@ -173,6 +177,8 @@ impl Atlas {
             self.mode(),
             Mode::Favorites
                 | Mode::Recent
+                | Mode::RadioFavorites
+                | Mode::RadioRecent
                 | Mode::TrackFavorites
                 | Mode::VideoFavorites
                 | Mode::TrackRecent
@@ -265,6 +271,8 @@ impl Atlas {
                     "Nenhum video encontrado.".into()
                 }
             }
+            Mode::RadioFavorites => "Nenhuma rádio favoritada ainda. Selecione uma estação e aperte F.".into(),
+            Mode::RadioRecent => "Nenhuma rádio ouvida ainda.".into(),
             Mode::TrackFavorites => "Nenhuma música favoritada ainda.".into(),
             Mode::VideoFavorites => "Nenhum vídeo favoritado ainda.".into(),
             Mode::TrackRecent => "Nenhuma música ouvida ainda.".into(),
@@ -469,7 +477,7 @@ impl Atlas {
 
     /// Saved list of one slot kind (per-mode Favoritos/Recentes tabs, F13).
     pub fn show_saved_kind(&mut self, mode: Mode, kind: u8) -> Vec<Effect> {
-        let recent = matches!(mode, Mode::TrackRecent | Mode::VideoRecent | Mode::PodRecent);
+        let recent = matches!(mode, Mode::RadioRecent | Mode::TrackRecent | Mode::VideoRecent | Mode::PodRecent);
         let effects = self.leave_search();
         self.local_error.clear();
         let source = if recent { self.recent.clone() } else { self.favorites.clone() };
@@ -511,7 +519,10 @@ impl Atlas {
         if matches!(self.mode(), Mode::VideoFavorites | Mode::VideoRecent) {
             return self.search_videos(text);
         }
-        if matches!(self.mode(), Mode::Podcasts | Mode::PodcastEpisodes | Mode::PodRecent) {
+        if matches!(
+            self.mode(),
+            Mode::Podcasts | Mode::PodcastEpisodes | Mode::PodRecent | Mode::PodcastSearch
+        ) {
             return self.search_podcast_shows(text);
         }
         let (ok, mut effects) = self.preview_search(text);
@@ -613,12 +624,12 @@ impl Atlas {
                 } else {
                     self.tracks = page.tracks.clone();
                 }
-                let mut rows: Vec<Station> = self.tracks.iter().map(crate::yt::Track::to_station).collect();
                 if mode == Mode::VideoSearch {
-                    for (row, track) in rows.iter_mut().zip(&self.tracks) {
-                        row.uuid = format!("vid:{}", track.video_id);
+                    for track in &mut self.tracks {
+                        track.kind = model::KIND_VIDEO;
                     }
                 }
+                let rows: Vec<Station> = self.tracks.iter().map(crate::yt::Track::to_station).collect();
                 self.set_list(mode, rows, true);
             }
             Err(e) => {
@@ -680,6 +691,9 @@ impl Atlas {
     /// Show-search completion: rows are `podshow:<browseId>` pseudo-stations (F13).
     pub fn apply_podcast_shows(&mut self, result: Result<Vec<crate::yt::PodcastShowRef>, String>) {
         self.fetching = None;
+        if self.mode() != Mode::PodcastSearch {
+            return;
+        }
         match result {
             Ok(shows) => {
                 let rows = shows
@@ -704,6 +718,9 @@ impl Atlas {
 
     /// One show's episodes as tracks in the discovery list (F13).
     pub fn apply_podcast_show_episodes(&mut self, result: Result<Vec<crate::yt::Track>, String>) {
+        if self.mode() != Mode::PodcastSearch {
+            return;
+        }
         match result {
             Ok(tracks) => {
                 self.tracks = tracks;
@@ -1008,7 +1025,9 @@ impl Atlas {
             Request::Languages => self.mode() == Mode::Languages,
             Request::Random(_) => self.mode() == Mode::Random && self.random_pending,
             Request::Search(text) => self.mode() == Mode::Search && self.search.trim() == text,
-            Request::TrackSearch(text) => self.mode() == Mode::TrackSearch && self.search.trim() == text,
+            Request::TrackSearch(text) => {
+                matches!(self.mode(), Mode::TrackSearch | Mode::VideoSearch) && self.search.trim() == text
+            }
             Request::TrackContinue(token) => {
                 matches!(self.mode(), Mode::TrackSearch | Mode::VideoSearch)
                     && self.search_cont.as_deref() == Some(token.as_str())
@@ -1434,6 +1453,7 @@ mod tests {
             artist: "Artist".into(),
             duration_secs: Some(secs),
             thumb: String::new(),
+            kind: model::KIND_TRACK,
         };
         let tracks = vec![track("AAAAAAAAAAA", "One", 61), track("BBBBBBBBBBB", "Two", 62)];
         atlas.apply_track_search(
