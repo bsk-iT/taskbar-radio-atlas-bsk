@@ -20,6 +20,8 @@ jobs:
       - name: Commit lock if changed
         shell: pwsh
         run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git diff --stat
           git add Cargo.lock
           git commit -m "chore: sincroniza Cargo.lock v0.3.0"
