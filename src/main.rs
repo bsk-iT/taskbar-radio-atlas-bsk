@@ -177,7 +177,7 @@ fn run(args: &[&str]) -> Result<(), String> {
         ["--subsonic"] => {
             let state = StateStore::new().and_then(|s| s.load()).map_err(|e| e.to_string())?;
             match &state.subsonic {
-                Some(config) => println!("subsonic: {} {}\n(user: {})", config.base, "", config.username),
+                Some(config) => println!("subsonic: {} \n(user: {})", config.base, config.username),
                 None => println!("subsonic: (unset)"),
             }
             return Ok(());
