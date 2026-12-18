@@ -60,6 +60,7 @@ impl Default for Options {
             max_body: 4_194_304,
             https_only: false,
             allow_fake_ip: false,
+            allow_private: false,
             headers: Vec::new(),
             idle_timeout: None,
             cancel: None,

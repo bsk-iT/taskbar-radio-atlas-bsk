@@ -111,11 +111,11 @@ fn md5(data: &[u8]) -> [u8; 16] {
 
 const ENTROPY: &[u8] = b"taskbar-radio-atlas-bsk-subsonic-v1";
 
-fn blob(data: &[u8]) -> windows::Win32::Security::Cryptography::DATA_BLOB {
-    windows::Win32::Security::Cryptography::DATA_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() }
+fn blob(data: &[u8]) -> windows::Win32::Security::DATA_BLOB {
+    windows::Win32::Security::DATA_BLOB { cbData: data.len() as u32, pbData: data.as_ptr().cast_mut() }
 }
 
-fn copy_blob(blob: &windows::Win32::Security::Cryptography::DATA_BLOB) -> Vec<u8> {
+fn copy_blob(blob: &windows::Win32::Security::DATA_BLOB) -> Vec<u8> {
     if blob.pbData.is_null() || blob.cbData == 0 {
         return Vec::new();
     }
@@ -124,7 +124,7 @@ fn copy_blob(blob: &windows::Win32::Security::Cryptography::DATA_BLOB) -> Vec<u8
 
 pub fn protect(secret: &[u8]) -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::CryptProtectData;
-    use windows::Win32::Security::Cryptography::DATA_BLOB;
+    use windows::Win32::Security::DATA_BLOB;
     let input = blob(secret);
     let entropy = blob(ENTROPY);
     let mut output = DATA_BLOB::default();
@@ -134,14 +134,14 @@ pub fn protect(secret: &[u8]) -> Result<Vec<u8>, String> {
     }
     let out = copy_blob(&output);
     unsafe {
-        let _ = windows::Win32::System::Memory::LocalFree(Some(output.pbData.cast()));
+        let _ = windows::Win32::Foundation::LocalFree(Some(output.pbData.cast()));
     }
     Ok(out)
 }
 
 pub fn unprotect(protected: &[u8]) -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::CryptUnprotectData;
-    use windows::Win32::Security::Cryptography::DATA_BLOB;
+    use windows::Win32::Security::DATA_BLOB;
     let input = blob(protected);
     let entropy = blob(ENTROPY);
     let mut output = DATA_BLOB::default();
@@ -151,7 +151,7 @@ pub fn unprotect(protected: &[u8]) -> Result<Vec<u8>, String> {
     }
     let out = copy_blob(&output);
     unsafe {
-        let _ = windows::Win32::System::Memory::LocalFree(Some(output.pbData.cast()));
+        let _ = windows::Win32::Foundation::LocalFree(Some(output.pbData.cast()));
     }
     Ok(out)
 }

@@ -293,20 +293,20 @@ mod tests {
     fn answers() {
         let at = |s: &str| SocketAddr::new(ip(s), 443);
         let remote = |_: IpAddr| Ok(false);
-        assert!(matches!(check_addresses([], false, remote), Err(GuardError::Empty)));
+        assert!(matches!(check_addresses([], false, false, remote), Err(GuardError::Empty)));
         assert!(matches!(
-            check_addresses([at("8.8.8.8"), at("127.0.0.1")], false, remote),
+            check_addresses([at("8.8.8.8"), at("127.0.0.1")], false, false, remote),
             Err(GuardError::NonPublic(_))
         ));
-        assert_eq!(check_addresses([at("8.8.8.8"), at("8.8.8.8")], false, remote).unwrap(), vec![at("8.8.8.8")]);
+        assert_eq!(check_addresses([at("8.8.8.8"), at("8.8.8.8")], false, false, remote).unwrap(), vec![at("8.8.8.8")]);
         assert!(matches!(
-            check_addresses((1..=17).map(|n| at(&format!("8.8.8.{n}"))), false, remote),
+            check_addresses((1..=17).map(|n| at(&format!("8.8.8.{n}"))), false, false, remote),
             Err(GuardError::TooMany)
         ));
         // A public address that routes to this machine is rejected like the original's route check.
         let local = |ip: IpAddr| Ok(ip == "8.8.4.4".parse::<IpAddr>().unwrap());
-        assert!(matches!(check_addresses([at("8.8.8.8"), at("8.8.4.4")], false, local), Err(GuardError::NonPublic(_))));
+        assert!(matches!(check_addresses([at("8.8.8.8"), at("8.8.4.4")], false, false, local), Err(GuardError::NonPublic(_))));
         let scoped: SocketAddr = "[2606:4700:4700::1111%7]:443".parse().unwrap();
-        assert_eq!(check_addresses([scoped], false, remote).unwrap(), vec![scoped]);
+        assert_eq!(check_addresses([scoped], false, false, remote).unwrap(), vec![scoped]);
     }
 }
