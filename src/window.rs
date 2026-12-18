@@ -85,7 +85,7 @@ fn progress_key(slot_url: &str) -> Option<String> {
     }
 }
 
-fn subsonic_client() -> Result<taskbar_radio_atlas_bsk::subsonic::Client, String> {
+fn subsonic_client() -> std::result::Result<taskbar_radio_atlas_bsk::subsonic::Client, String> {
     let store = StateStore::new().map_err(|e| e.to_string())?;
     let state = store.load().map_err(|e| e.to_string())?;
     let config = state.subsonic.ok_or_else(|| "Subsonic não configurado — use --subsonic add".to_string())?;
