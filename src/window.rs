@@ -1043,8 +1043,10 @@ impl App {
                         });
                         continue;
                     }
-                    if matches!(&request, Request::TrackSearch(_) | Request::TrackContinue(_) | Request::PodcastShows(_))
-                    {
+                    if matches!(
+                        &request,
+                        Request::TrackSearch(_) | Request::TrackContinue(_) | Request::PodcastShows(_)
+                    ) {
                         let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
                         let filter = if self.atlas.mode() == Mode::VideoSearch {
                             taskbar_radio_atlas_bsk::yt::FILTER_VIDEOS
@@ -1090,7 +1092,9 @@ impl App {
                             Request::ByTag(tag) => client.by_tag(tag),
                             Request::ByLanguage(language) => client.by_language(language),
                             // Intercepted before this spawn; kept for exhaustiveness.
-                            Request::TrackSearch(_) | Request::TrackContinue(_) | Request::PodcastShows(_) => Ok(Vec::new()),
+                            Request::TrackSearch(_) | Request::TrackContinue(_) | Request::PodcastShows(_) => {
+                                Ok(Vec::new())
+                            }
                             Request::SubsonicSearch(_) => Ok(Vec::new()),
                         };
                         let _ = tx.send(Done::Fetch(request, result));

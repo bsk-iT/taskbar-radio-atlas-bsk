@@ -495,10 +495,8 @@ pub fn continuation_token(response: &Value) -> Option<String> {
     fn walk(value: &Value) -> Option<String> {
         match value {
             Value::Object(map) => {
-                if let Some(t) = map
-                    .get("nextContinuationData")
-                    .and_then(|v| v.get("continuation"))
-                    .and_then(Value::as_str)
+                if let Some(t) =
+                    map.get("nextContinuationData").and_then(|v| v.get("continuation")).and_then(Value::as_str)
                 {
                     return Some(t.to_owned());
                 }
@@ -615,11 +613,15 @@ pub fn parse_show_episodes(response: &Value) -> Vec<Track> {
             .map(runs_text)
             .and_then(|s| parse_duration(s.trim()))
             .or_else(|| {
-                item.get("subtitle")
-                    .map(runs_text)
-                    .and_then(|s| s.split('·').find_map(|p| parse_duration(p.trim())))
+                item.get("subtitle").map(runs_text).and_then(|s| s.split('·').find_map(|p| parse_duration(p.trim())))
             });
-        Some(Track { video_id, title: title.trim().to_owned(), artist, duration_secs: duration, thumb: thumb_url(item) })
+        Some(Track {
+            video_id,
+            title: title.trim().to_owned(),
+            artist,
+            duration_secs: duration,
+            thumb: thumb_url(item),
+        })
     }
     fn walk(value: &Value, fallback: &str, out: &mut Vec<Track>) {
         match value {
