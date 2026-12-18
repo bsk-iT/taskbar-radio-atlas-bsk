@@ -51,15 +51,54 @@ pub const PANEL_W: f32 = 420.0;
 pub const PANEL_H: f32 = 676.0;
 /// Space between the panel and the taskbar, the same as the tray menu's.
 pub const PANEL_GAP: f32 = 12.0;
-/// Header lettering: pixel size and rows ("BSK RADIO", the technique of bsk-tools-iT's logo).
+/// Header lettering: pixel size ("BSK RADIO" & friends, the technique of bsk-tools-iT's logo).
 pub const LOGO_PIXEL: f32 = 6.0;
-pub const LOGO_ROWS: [&str; 5] = [
-    "XX. XXX X.X   XX. XXX XX. X XXX",
-    "X.X X.. X.X   X.X X.X X.X X X.X",
-    "XX. XXX XX.   XX. XXX X.X X X.X",
-    "X.X ..X X.X   X.X X.X X.X X X.X",
-    "XX. XXX X.X   X.X X.X XX. X XXX",
-];
+
+/// 3x5 pixel glyphs for the wordmark letters (the modes spell RADIO / MUSIC / VIDEO / PODCAST).
+fn glyph(ch: char) -> [&'static str; 5] {
+    match ch {
+        'B' => ["XX.", "X.X", "XX.", "X.X", "XX."],
+        'S' => ["XXX", "X..", "XXX", "..X", "XXX"],
+        'K' => ["X.X", "X.X", "XX.", "X.X", "X.X"],
+        'R' => ["XX.", "X.X", "XX.", "X.X", "X.X"],
+        'A' => ["XXX", "X.X", "XXX", "X.X", "X.X"],
+        'D' => ["XX.", "X.X", "X.X", "X.X", "XX."],
+        'I' => [".X.", ".X.", ".X.", ".X.", ".X."],
+        'O' => ["XXX", "X.X", "X.X", "X.X", "XXX"],
+        'M' => ["X.X", "XXX", "X.X", "X.X", "X.X"],
+        'U' => ["X.X", "X.X", "X.X", "X.X", "XXX"],
+        'C' => [".XX", "X..", "X..", "X..", ".XX"],
+        'V' => ["X.X", "X.X", "X.X", "X.X", ".X."],
+        'E' => ["XXX", "X..", "XX.", "X..", "XXX"],
+        'P' => ["XX.", "X.X", "XX.", "X..", "X.."],
+        'T' => ["XXX", ".X.", ".X.", ".X.", ".X."],
+        _ => ["...", "...", "...", "...", "..."],
+    }
+}
+
+/// Pixel rows for a wordmark ("BSK RADIO" per UI mode); '.' is an empty cell.
+pub fn logo_rows(word: &str) -> Vec<String> {
+    let mut rows = vec![String::new(); 5];
+    for ch in word.chars() {
+        if ch == ' ' {
+            for row in &mut rows {
+                row.push_str("...");
+            }
+            continue;
+        }
+        let g = glyph(ch);
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.push_str(g[i]);
+            row.push('.');
+        }
+    }
+    for row in &mut rows {
+        if row.ends_with('.') {
+            row.pop();
+        }
+    }
+    rows
+}
 const TITLE_H: f32 = LOGO_PIXEL * 5.0;
 /// Shortest globe worth drawing.
 const MAP_MIN: f32 = 120.0;
@@ -132,6 +171,8 @@ pub struct Layout {
     /// The equalizer mark and the lettering.
     pub mark: Rect,
     pub title: Rect,
+    /// UI-mode segmented control (radio / music / video / podcasts), header right.
+    pub modes: Vec<Rect>,
     pub search: Rect,
     pub random: Rect,
     /// Everything under the header (the output menu may rise over the globe).
@@ -161,13 +202,34 @@ pub struct Layout {
 impl Layout {
     /// Top to bottom: lettering, search and random, the compact globe, tabs, list, player.
     /// `tab_widths` are the measured tab label widths; `track` says whether a track line shows.
-    pub fn new(width: f32, height: f32, tab_widths: &[f32], count_width: f32, track: bool) -> Self {
+    pub fn new(
+        width: f32,
+        height: f32,
+        tab_widths: &[f32],
+        count_width: f32,
+        track: bool,
+        mode_widths: &[f32],
+        title_w: f32,
+    ) -> Self {
         let mut l = Layout { width, height, ..Default::default() };
         let header_h = EDGE + TITLE_H + SM + CONTROL + EDGE;
         l.header = Rect::new(0.0, 0.0, width, header_h);
         l.mark = Rect::new(EDGE + XS, EDGE, TITLE_H, TITLE_H);
-        let title_w = LOGO_ROWS[0].len() as f32 * LOGO_PIXEL;
-        l.title = Rect::new(l.mark.right() + MD, EDGE, title_w, TITLE_H);
+        // Mode segmented control, right-aligned on the lettering row; the wordmark yields width.
+        let seg_h = 20.0;
+        let seg_pad = 7.0;
+        let seg_total: f32 = mode_widths.iter().map(|w| w + seg_pad * 2.0).sum::<f32>()
+            + XS * (mode_widths.len().saturating_sub(1) as f32);
+        let seg_y = EDGE + (TITLE_H - seg_h) / 2.0;
+        let mut seg_x = (width - EDGE - seg_total).max(0.0);
+        for w in mode_widths {
+            let rect_w = w + seg_pad * 2.0;
+            l.modes.push(Rect::new(seg_x, seg_y, rect_w, seg_h));
+            seg_x += rect_w + XS;
+        }
+        let title_x = l.mark.right() + MD;
+        let title_avail = (l.modes.first().map_or(width, |m| m.x) - MD - title_x).max(0.0);
+        l.title = Rect::new(title_x, EDGE, title_w.min(title_avail), TITLE_H);
         let row = EDGE + TITLE_H + SM;
         l.random = Rect::new(width - EDGE - CONTROL, row, CONTROL, CONTROL);
         l.search = Rect::new(EDGE, row, (l.random.x - XS - EDGE).max(0.0), CONTROL);

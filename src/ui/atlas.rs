@@ -37,6 +37,15 @@ pub enum Mode {
     LocalFiles,
     /// Subsonic library search results (F12); rows are `subsonic:<id>` slots.
     SubsonicSearch,
+    /// YouTube video search results; rows mirror `tracks` with `vid:` uuids (F13).
+    VideoSearch,
+    /// Favorites filtered to one slot kind (F13); rows live in `filtered`.
+    TrackFavorites,
+    VideoFavorites,
+    /// Recent plays filtered to one slot kind (F13); rows live in `filtered`.
+    TrackRecent,
+    VideoRecent,
+    PodRecent,
 }
 
 /// A browse row: `tag:<name>` / `lang:<name>` uuid, display name carries the station count.
@@ -126,6 +135,8 @@ pub struct Atlas {
     subs: Vec<crate::podcasts::FeedSub>,
     episodes: Vec<crate::podcasts::Episode>,
     songs: Vec<crate::subsonic::Song>,
+    /// Favorites/recent filtered by slot kind behind the per-mode saved tabs (F13).
+    filtered: Vec<Station>,
 }
 
 impl Atlas {
@@ -140,11 +151,25 @@ impl Atlas {
         match self.mode() {
             Mode::Favorites => &self.favorites,
             Mode::Recent => &self.recent,
+            Mode::TrackFavorites
+            | Mode::VideoFavorites
+            | Mode::TrackRecent
+            | Mode::VideoRecent
+            | Mode::PodRecent => &self.filtered,
             _ => &self.results,
         }
     }
     pub fn remote(&self) -> bool {
-        !matches!(self.mode(), Mode::Favorites | Mode::Recent)
+        !matches!(
+            self.mode(),
+            Mode::Favorites
+                | Mode::Recent
+                | Mode::TrackFavorites
+                | Mode::VideoFavorites
+                | Mode::TrackRecent
+                | Mode::VideoRecent
+                | Mode::PodRecent
+        )
     }
     pub fn fetching(&self) -> bool {
         self.fetching.is_some() || self.queued.is_some()
@@ -224,6 +249,18 @@ impl Atlas {
                     "Nenhuma faixa encontrada.".into()
                 }
             }
+            Mode::VideoSearch => {
+                if self.search.trim().is_empty() {
+                    "Digite o nome do video e aperte Enter.".into()
+                } else {
+                    "Nenhum video encontrado.".into()
+                }
+            }
+            Mode::TrackFavorites => "Nenhuma música favoritada ainda.".into(),
+            Mode::VideoFavorites => "Nenhum vídeo favoritado ainda.".into(),
+            Mode::TrackRecent => "Nenhuma música ouvida ainda.".into(),
+            Mode::VideoRecent => "Nenhum vídeo assistido ainda.".into(),
+            Mode::PodRecent => "Nenhum episódio ouvido ainda.".into(),
             Mode::Trending => "Nenhuma estação em alta agora.".into(),
             Mode::Tags => "Sem gêneros no diretório.".into(),
             Mode::Languages => "Sem idiomas no diretório.".into(),
@@ -356,7 +393,7 @@ impl Atlas {
             self.songs.get(index)?;
             return Some(Effect::PlaySubsonic(self.songs.clone(), index));
         }
-        if self.mode() == Mode::TrackSearch {
+        if matches!(self.mode(), Mode::TrackSearch | Mode::VideoSearch) {
             let index = self.selected?;
             self.tracks.get(index)?;
             return Some(Effect::PlayTracks(self.tracks.clone(), index));
@@ -405,6 +442,20 @@ impl Atlas {
         effects
     }
 
+    /// Saved list of one slot kind (per-mode Favoritos/Recentes tabs, F13).
+    pub fn show_saved_kind(&mut self, mode: Mode, kind: u8) -> Vec<Effect> {
+        let recent = matches!(mode, Mode::TrackRecent | Mode::VideoRecent | Mode::PodRecent);
+        let mut effects = self.leave_search();
+        self.local_error.clear();
+        let source = if recent { self.recent.clone() } else { self.favorites.clone() };
+        self.filtered =
+            source.into_iter().filter(|s| model::slot_kind(&s.uuid) == kind).collect();
+        self.mode = Some(mode);
+        self.random_pending = false;
+        self.selected = (!self.filtered.is_empty()).then_some(0);
+        effects
+    }
+
     /// Live filter of the catalog while typing; false when the text is blank.
     pub fn preview_search(&mut self, text: &str) -> (bool, Vec<Effect>) {
         let query = text.trim();
@@ -427,6 +478,18 @@ impl Atlas {
         if self.mode() == Mode::TrackSearch {
             return self.search_tracks(text);
         }
+        if self.mode() == Mode::VideoSearch {
+            return self.search_videos(text);
+        }
+        if matches!(self.mode(), Mode::TrackFavorites | Mode::TrackRecent) {
+            return self.search_tracks(text);
+        }
+        if matches!(self.mode(), Mode::VideoFavorites | Mode::VideoRecent) {
+            return self.search_videos(text);
+        }
+        if matches!(self.mode(), Mode::Podcasts | Mode::PodcastEpisodes | Mode::PodRecent) {
+            return Vec::new();
+        }
         let (ok, mut effects) = self.preview_search(text);
         if ok {
             effects.extend(self.start_fetch(Request::Search(text.trim().to_owned())));
@@ -446,6 +509,34 @@ impl Atlas {
             self.set_list(Mode::TrackSearch, Vec::new(), false);
         }
         self.start_fetch(Request::TrackSearch(query)).into_iter().collect()
+    }
+
+    /// YouTube video search (same fetch as tracks; rows get `vid:` uuids on apply, F13).
+    pub fn search_videos(&mut self, text: &str) -> Vec<Effect> {
+        let query = text.trim().to_owned();
+        if query.is_empty() {
+            return self.show_video_search();
+        }
+        self.search = text.to_owned();
+        self.fetch_error.clear();
+        if self.mode() != Mode::VideoSearch {
+            self.set_list(Mode::VideoSearch, Vec::new(), false);
+        }
+        self.start_fetch(Request::TrackSearch(query)).into_iter().collect()
+    }
+
+    /// Open the Vídeos tab: reuse the box text when there is one, otherwise an empty teach state.
+    pub fn show_video_search(&mut self) -> Vec<Effect> {
+        self.queued = None;
+        self.restore_playing_country();
+        self.fetch_error.clear();
+        if self.search.trim().is_empty() {
+            self.set_list(Mode::VideoSearch, Vec::new(), false);
+            Vec::new()
+        } else {
+            let text = self.search.clone();
+            self.search_videos(&text)
+        }
     }
 
     /// Open the Músicas tab: reuse the box text when there is one, otherwise an empty teach state.
@@ -478,15 +569,21 @@ impl Atlas {
         if !self.still_wanted(&request) {
             return Vec::new();
         }
+        let mode = if self.mode() == Mode::VideoSearch { Mode::VideoSearch } else { Mode::TrackSearch };
         match result {
             Ok(tracks) => {
                 self.tracks = tracks.clone();
-                let rows = tracks.iter().map(crate::yt::Track::to_station).collect();
-                self.set_list(Mode::TrackSearch, rows, true);
+                let mut rows: Vec<Station> = tracks.iter().map(crate::yt::Track::to_station).collect();
+                if mode == Mode::VideoSearch {
+                    for (row, track) in rows.iter_mut().zip(&tracks) {
+                        row.uuid = format!("vid:{}", track.video_id);
+                    }
+                }
+                self.set_list(mode, rows, true);
             }
             Err(e) => {
                 self.fetch_error = e;
-                self.set_list(Mode::TrackSearch, Vec::new(), false);
+                self.set_list(mode, Vec::new(), false);
             }
         }
         Vec::new()
@@ -582,6 +679,16 @@ impl Atlas {
             })
             .collect();
         self.set_list(Mode::Podcasts, rows, false);
+        Vec::new()
+    }
+
+    /// Open the Episódios tab over the last fetched feed (F13).
+    pub fn show_episodes(&mut self) -> Vec<Effect> {
+        self.queued = None;
+        self.restore_playing_country();
+        self.fetch_error.clear();
+        let rows = self.episodes.iter().map(crate::podcasts::Episode::to_station).collect();
+        self.set_list(Mode::PodcastEpisodes, rows, false);
         Vec::new()
     }
 
