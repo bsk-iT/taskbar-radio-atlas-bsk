@@ -189,13 +189,19 @@ fn run(args: &[&str]) -> Result<(), String> {
         }
         ["--subsonic", "add", base, user, password] => {
             let store = StateStore::new().map_err(|e| e.to_string())?;
-            let base = taskbar_radio_atlas_bsk::subsonic::valid_base(base).ok_or_else(|| "URL do servidor inválida".to_string())?;
+            let base = taskbar_radio_atlas_bsk::subsonic::valid_base(base)
+                .ok_or_else(|| "URL do servidor inválida".to_string())?;
             let config = taskbar_radio_atlas_bsk::subsonic::Config { base, username: user.to_string() };
             let client = taskbar_radio_atlas_bsk::subsonic::Client::with_password(config.clone(), password.as_bytes());
             client.ping()?;
             let protected = taskbar_radio_atlas_bsk::subsonic::protect(password.as_bytes())?;
-            store.set_subsonic(&config, &taskbar_radio_atlas_bsk::subsonic::b64_encode(&protected)).map_err(|e| e.to_string())?;
-            println!("subsonic registrado: {} (usuário {user}) — a senha fica visível no histórico do shell", config.base);
+            store
+                .set_subsonic(&config, &taskbar_radio_atlas_bsk::subsonic::b64_encode(&protected))
+                .map_err(|e| e.to_string())?;
+            println!(
+                "subsonic registrado: {} (usuário {user}) — a senha fica visível no histórico do shell",
+                config.base
+            );
             return Ok(());
         }
         ["--vote", uuid] => {

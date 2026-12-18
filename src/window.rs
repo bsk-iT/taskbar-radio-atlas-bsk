@@ -389,10 +389,7 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
             state.recording,
             state.addons.clone(),
             state.eq_preset.clone(),
-            state
-                .subsonic
-                .clone()
-                .zip(taskbar_radio_atlas_bsk::subsonic::b64_decode(&state.subsonic_secret)),
+            state.subsonic.clone().zip(taskbar_radio_atlas_bsk::subsonic::b64_decode(&state.subsonic_secret)),
         ),
         _ => (70, String::new(), false, false, false, Vec::new(), "flat".to_owned(), None),
     };

@@ -360,11 +360,13 @@ fn request(url: &Url, opts: &Options, deadline: Instant, method: &str, body: Opt
     let addresses: Vec<SocketAddr> = if opts.allow_loopback_for_tests && url.host == "localhost" {
         vec![SocketAddr::from(([127, 0, 0, 1], url.port))]
     } else {
-        crate::netguard::check_host_private(&url.host, url.port, opts.allow_fake_ip, opts.allow_private).map_err(Error::Guard)?
+        crate::netguard::check_host_private(&url.host, url.port, opts.allow_fake_ip, opts.allow_private)
+            .map_err(Error::Guard)?
     };
     #[cfg(not(test))]
     let addresses: Vec<SocketAddr> =
-        crate::netguard::check_host_private(&url.host, url.port, opts.allow_fake_ip, opts.allow_private).map_err(Error::Guard)?;
+        crate::netguard::check_host_private(&url.host, url.port, opts.allow_fake_ip, opts.allow_private)
+            .map_err(Error::Guard)?;
     let mut last = None;
     let mut socket = None;
     for addr in addresses {

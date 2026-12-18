@@ -290,7 +290,8 @@ fn parse_search2(root: &Value) -> Result<Vec<Song>, String> {
             if id.is_empty() || id.len() > 500 {
                 return None;
             }
-            let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("").chars().take(500).collect::<String>();
+            let text =
+                |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("").chars().take(500).collect::<String>();
             Some(Song {
                 id: id.to_owned(),
                 title: text("title"),
