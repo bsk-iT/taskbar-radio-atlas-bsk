@@ -212,6 +212,7 @@ struct App {
     recorded: String,
     clicked: String,
     player_error: String,
+    err_expanded: bool,
     volume: u8,
     volume_pending: bool,
     outputs: Vec<Output>,
@@ -466,6 +467,7 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
         recorded: String::new(),
         clicked: String::new(),
         player_error: String::new(),
+        err_expanded: false,
         volume,
         volume_pending: false,
         outputs: Vec::new(),
@@ -1018,6 +1020,7 @@ impl App {
                 }
                 Effect::Play(stations, index) => {
                     self.player_error.clear();
+                self.err_expanded = false;
                     if let Some(station) = stations.get(index) {
                         self.focus_station(station);
                         if let Some(key) = progress_key(&station.url) {
@@ -1036,6 +1039,7 @@ impl App {
                 }
                 Effect::PlayTracks(tracks, index) => {
                     self.player_error.clear();
+                self.err_expanded = false;
                     self.player.play_tracks(tracks, index);
                 }
                 Effect::FetchPodcast(url) => {
@@ -1050,6 +1054,7 @@ impl App {
                 }
                 Effect::PlaySubsonic(songs, index) => {
                     self.player_error.clear();
+                self.err_expanded = false;
                     if let Some(song) = songs.get(index) {
                         let hint = self
                             .store
@@ -1065,6 +1070,7 @@ impl App {
                 }
                 Effect::PlayPodcasts(episodes, index) => {
                     self.player_error.clear();
+                self.err_expanded = false;
                     if let Some(episode) = episodes.get(index) {
                         let hint = self
                             .store
@@ -1554,6 +1560,7 @@ impl App {
             self.stop();
         } else if s.running {
             self.player_error.clear();
+                self.err_expanded = false;
             self.player.toggle();
         } else if !self.atlas.recent.is_empty() {
             // The original's "resume": the last station heard, with the history as the queue.
@@ -1614,6 +1621,7 @@ impl App {
     fn play_pause(&mut self) {
         if self.status.running {
             self.player_error.clear();
+                self.err_expanded = false;
             self.player.toggle();
         } else {
             self.play_selected();
@@ -1623,6 +1631,7 @@ impl App {
     fn stop(&mut self) {
         self.atlas.stop_requested();
         self.player_error.clear();
+                self.err_expanded = false;
         self.player.stop();
     }
 
@@ -1681,6 +1690,7 @@ impl App {
             Ok(()) => {
                 self.menu_open = false;
                 self.player_error.clear();
+                self.err_expanded = false;
                 if let Some(store) = &self.store {
                     let _ = store.set_output(&id);
                 }
@@ -1824,6 +1834,7 @@ impl App {
         let playing_uuid = self.status.station.as_ref().map_or("", |s| s.uuid.as_str());
         for (rect, hit, enabled) in [
             (Rect { x: text_x, w: track_w, ..l.track }, Hit::Track, self.track_visible()),
+            (Rect { x: text_x, w: l.status.right() - text_x, ..l.status }, Hit::Track, !self.player_error.is_empty() || !self.status.error.is_empty()),
             (l.playing_favorite, Hit::PlayingFavorite, self.status.running && !playing_uuid.is_empty()),
             (l.previous, Hit::Previous, true),
             (l.play, Hit::PlayPause, true),
@@ -1912,7 +1923,13 @@ impl App {
                     self.toggle_favorite(station);
                 }
             }
-            Hit::Track => self.copy_track(),
+            Hit::Track => {
+                if !self.player_error.is_empty() || !self.status.error.is_empty() {
+                    self.err_expanded = !self.err_expanded;
+                } else {
+                    self.copy_track();
+                }
+            }
             Hit::PlayingFavorite => {
                 if let Some(station) = self.status.station.clone() {
                     self.toggle_favorite(station);
@@ -1920,11 +1937,13 @@ impl App {
             }
             Hit::Previous => {
                 self.player_error.clear();
+                self.err_expanded = false;
                 self.player.previous();
             }
             Hit::PlayPause => self.play_pause(),
             Hit::Next => {
                 self.player_error.clear();
+                self.err_expanded = false;
                 self.player.next();
             }
             Hit::Stop => self.stop(),
@@ -2462,13 +2481,15 @@ impl App {
 
     fn paint_header(&self, c: &Canvas) {
         let (l, t) = (&self.layout, &self.theme);
-        // Equalizer mark (the widget's own icon) in the accent, then the lettering with the
-        // theme's diagonal gradient.
+        // Equalizer mark (the widget's own icon) in the theme's base accent, then the lettering
+        // with the theme's diagonal gradient. The brand mark keeps its original colour: the
+        // dynamic cover-art tint (`theme.accent`) applies to player/selection only.
+        let brand = theme::Theme::new(t.light).accent;
         let m = l.mark;
         let bar_w = m.w / 7.0;
         for (i, level) in [0.55f32, 1.0, 0.7, 0.4].iter().enumerate() {
             let h = m.h * level;
-            c.round(Rect::new(m.x + bar_w * i as f32 * 2.0, m.bottom() - h, bar_w, h), 1.0, t.accent, 1.0);
+            c.round(Rect::new(m.x + bar_w * i as f32 * 2.0, m.bottom() - h, bar_w, h), 1.0, brand, 1.0);
         }
         let (cols, rows) = (layout::LOGO_ROWS[0].len(), layout::LOGO_ROWS.len());
         for (row, line) in layout::LOGO_ROWS.iter().enumerate() {
@@ -2691,7 +2712,11 @@ impl App {
         };
         let status_rect = Rect { x: name_x, w: l.status.right() - name_x, ..l.status };
         let (rgb, alpha) = if urgent { (t.urgent, 1.0) } else { (t.foreground, 0.56) };
+        let status = if urgent && !self.err_expanded { format!("{status} (toque p/ detalhe)") } else { status };
         c.text(status_rect, &status, &c.fonts.caption, rgb, alpha, Align::Left);
+        if urgent && self.err_expanded {
+            self.paint_error_detail(c, &l);
+        }
         if let Some(station) = station.filter(|s| !s.uuid.is_empty()) {
             let favorite = self.atlas.is_favorite(&station.uuid);
             let (glyph, rgb) = if favorite { (glyph::STAR_FILLED, t.favorite) } else { (glyph::STAR, t.foreground) };
@@ -2732,6 +2757,53 @@ impl App {
             );
         }
         Ok(())
+    }
+
+    /// Expanded error overlay above the player: full message + technical detail, wrapped.
+    fn paint_error_detail(&self, c: &Canvas, l: &Layout) {
+        let t = &self.theme;
+        let title = if !self.player_error.is_empty() {
+            self.player_error.clone()
+        } else {
+            self.status.error.clone()
+        };
+        let width = l.player.w - 2.0 * layout::MD - 16.0;
+        let mut lines = self.wrap_lines(&title, width);
+        if !self.status.error_detail.is_empty() {
+            lines.extend(self.wrap_lines(&self.status.error_detail, width));
+        }
+        lines.push("Diagnóstico completo no menu da bandeja: Copiar diagnóstico".into());
+        let line_h = 15.0;
+        let h = lines.len() as f32 * line_h + 14.0;
+        let r = Rect::new(l.player.x + layout::MD, (l.player.y - h - 6.0).max(4.0), l.player.w - 2.0 * layout::MD, h);
+        c.round(r, 6.0, mix(t.background, t.foreground, 0.12), 1.0);
+        c.outline(r, 6.0, t.urgent, 0.6, 1.0);
+        for (i, line) in lines.iter().enumerate() {
+            let lr = Rect::new(r.x + 8.0, r.y + 7.0 + i as f32 * line_h, r.w - 16.0, line_h);
+            let (rgb, a) = if i == 0 { (t.urgent, 1.0) } else { (t.foreground, 0.9) };
+            c.text(lr, line, &c.fonts.caption, rgb, a, Align::Left);
+        }
+    }
+
+    fn wrap_lines(&self, text: &str, width: f32) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut cur = String::new();
+        for word in text.split_whitespace() {
+            let trial = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+            if self.fonts.measure(&trial, &self.fonts.caption) > width && !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+                cur = word.to_string();
+            } else {
+                cur = trial;
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines
     }
 
     fn paint_logo(&mut self, target: &ID2D1RenderTarget, r: Rect) -> Result<()> {
