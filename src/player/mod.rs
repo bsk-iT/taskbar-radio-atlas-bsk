@@ -1145,11 +1145,12 @@ fn download_ranges(
         };
         if let Ok(mut stream) = net::open(url.as_str(), &opts) {
             if stream.status == 200 {
-                let expected = stream
+                // None = no header (chunked ok); Some(None) = header present but garbage -> reject.
+                let expected: Option<Option<u64>> = stream
                     .headers
                     .iter()
                     .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
-                    .and_then(|(_, v)| v.trim().parse::<u64>().ok());
+                    .map(|(_, v)| v.trim().parse::<u64>().ok());
                 let full = (|| -> Result<u64, String> {
                     let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
                     let mut written = 0u64;
@@ -1167,8 +1168,13 @@ fn download_ranges(
                     }
                     Ok(written)
                 })();
+                let length_ok = match expected {
+                    None => true,
+                    Some(Some(e)) => full.as_ref().is_ok_and(|w| *w == e),
+                    Some(None) => false,
+                };
                 match full {
-                    Ok(written) if expected.is_none_or(|e| e == written) => return Ok(()),
+                    Ok(_) if length_ok => return Ok(()),
                     _ => {
                         let _ = std::fs::remove_file(path);
                     }
