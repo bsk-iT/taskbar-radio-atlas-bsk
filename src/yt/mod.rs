@@ -216,6 +216,10 @@ impl Client {
     }
 
     fn post_music(&self, endpoint: &str, extra: Value) -> Result<Value, String> {
+        self.post_music_q(endpoint, extra, "")
+    }
+
+    fn post_music_q(&self, endpoint: &str, extra: Value, query: &str) -> Result<Value, String> {
         let visitor = self.visitor_data();
         let mut headers = vec![
             ("User-Agent".to_owned(), WEB_USER_AGENT.to_owned()),
@@ -248,7 +252,7 @@ impl Client {
         if let Value::Object(extra) = extra {
             body.as_object_mut().expect("object").extend(extra);
         }
-        let url = format!("{MUSIC_BASE}/{endpoint}?prettyPrint=false&hl={HL}");
+        let url = format!("{MUSIC_BASE}/{endpoint}?prettyPrint=false&hl={HL}{query}");
         let response = net::post(&url, &options(headers), &serde_json::to_vec(&body).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
         if response.status != 200 {
@@ -267,6 +271,36 @@ impl Client {
     /// Search YouTube Music and parse the song rows.
     pub fn search(&self, query: &str) -> Result<Vec<Track>, String> {
         Ok(parse_search_tracks(&self.search_response(query)?))
+    }
+
+    /// One filtered search page (F13): `params` is the type filter (songs/videos/podcasts).
+    pub fn search_page(&self, query: &str, params: Option<&str>) -> Result<SearchPage, String> {
+        let mut extra = json!({ "query": query });
+        if let Some(p) = params {
+            extra["params"] = json!(p);
+        }
+        let response = self.post_music("search", extra)?;
+        Ok(SearchPage { tracks: parse_search_tracks(&response), continuation: continuation_token(&response) })
+    }
+
+    /// Next page of a filtered search via its continuation token (F13).
+    pub fn search_continuation(&self, token: &str) -> Result<SearchPage, String> {
+        let enc = url_encode(token);
+        let suffix = format!("&ctoken={enc}&continuation={enc}&type=next");
+        let response = self.post_music_q("search", json!({ "continuation": token }), &suffix)?;
+        Ok(SearchPage { tracks: parse_search_tracks(&response), continuation: continuation_token(&response) })
+    }
+
+    /// Podcast shows matching `query` (F13 discovery; NepTune SEARCH_SHOWS params).
+    pub fn search_podcast_shows(&self, query: &str) -> Result<Vec<PodcastShowRef>, String> {
+        let response = self.post_music("search", json!({ "query": query, "params": FILTER_PODCAST_SHOWS }))?;
+        Ok(parse_shows(&response))
+    }
+
+    /// Episodes of one podcast show browse page, as playable tracks (F13).
+    pub fn podcast_show_episodes(&self, browse_id: &str) -> Result<Vec<Track>, String> {
+        let response = self.browse(browse_id, None)?;
+        Ok(parse_show_episodes(&response))
     }
 
     /// Raw browse response (page shapes are parsed by consumers later; F9 keeps the value).
@@ -421,6 +455,199 @@ fn thumb_url(item: &Value) -> String {
         }
     }
     find_thumbs(item).unwrap_or_default()
+}
+
+/// Search type filters (WEB_REMIX `params`): songs / videos only, never the mixed page (F13).
+pub const FILTER_SONGS: &str = "EgWKAQIIAWoKEAkQChAFEAMQBA==";
+pub const FILTER_VIDEOS: &str = "EgWKAQIQAWoKEAkQChAFEAMQBA==";
+pub const FILTER_PODCAST_SHOWS: &str = "EgWKAQJQAWoKEAkQChAFEAMQBA==";
+
+/// One search page plus the token for the next (F13 pagination).
+#[derive(Clone, Debug)]
+pub struct SearchPage {
+    pub tracks: Vec<Track>,
+    pub continuation: Option<String>,
+}
+
+/// A podcast show search hit (F13): opens by `browse_id`.
+#[derive(Clone, Debug)]
+pub struct PodcastShowRef {
+    pub browse_id: String,
+    pub title: String,
+    pub author: String,
+    pub thumb: String,
+}
+
+fn url_encode(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    for b in token.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Next-page token anywhere in a search/browse envelope: `nextContinuationData.continuation`
+/// (later pages) or a `continuationCommand.token` (first page tail item).
+pub fn continuation_token(response: &Value) -> Option<String> {
+    fn walk(value: &Value) -> Option<String> {
+        match value {
+            Value::Object(map) => {
+                if let Some(t) = map
+                    .get("nextContinuationData")
+                    .and_then(|v| v.get("continuation"))
+                    .and_then(Value::as_str)
+                {
+                    return Some(t.to_owned());
+                }
+                if let Some(t) = map.get("continuationCommand").and_then(|v| v.get("token")).and_then(Value::as_str) {
+                    return Some(t.to_owned());
+                }
+                for v in map.values() {
+                    if let Some(t) = walk(v) {
+                        return Some(t);
+                    }
+                }
+                None
+            }
+            Value::Array(items) => items.iter().find_map(walk),
+            _ => None,
+        }
+    }
+    walk(response)
+}
+
+/// Podcast shows from a shows-filtered search (rows whose browse id is an MPSP show).
+pub fn parse_shows(response: &Value) -> Vec<PodcastShowRef> {
+    fn walk(value: &Value, out: &mut Vec<PodcastShowRef>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                    let browse_id = item
+                        .get("navigationEndpoint")
+                        .and_then(|v| v.get("browseEndpoint"))
+                        .and_then(|v| v.get("browseId"))
+                        .and_then(Value::as_str)
+                        .filter(|id| id.starts_with("MPSP"));
+                    if let Some(browse_id) = browse_id {
+                        let flex = item.get("flexColumns").and_then(Value::as_array);
+                        let title = flex.and_then(|f| f.first()).map(runs_text).unwrap_or_default();
+                        if !title.trim().is_empty() {
+                            let author = flex.and_then(|f| f.get(1)).map(runs_text).unwrap_or_default();
+                            let show = PodcastShowRef {
+                                browse_id: browse_id.to_owned(),
+                                title: title.trim().to_owned(),
+                                author: author.trim().to_owned(),
+                                thumb: thumb_url(item),
+                            };
+                            if !out.iter().any(|s| s.browse_id == show.browse_id) {
+                                out.push(show);
+                            }
+                        }
+                    }
+                    return;
+                }
+                for v in map.values() {
+                    walk(v, out);
+                }
+            }
+            Value::Array(items) => {
+                for v in items {
+                    walk(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut shows = Vec::new();
+    walk(response, &mut shows);
+    shows
+}
+
+/// Show-page episodes (`musicMultiRowListItemRenderer`) as tracks.
+pub fn parse_show_episodes(response: &Value) -> Vec<Track> {
+    fn show_title(value: &Value) -> String {
+        match value {
+            Value::Object(map) => {
+                if let Some(header) = map.get("musicResponsiveHeaderRenderer") {
+                    let title = header.get("title").map(runs_text).unwrap_or_default();
+                    if !title.trim().is_empty() {
+                        return title;
+                    }
+                }
+                for v in map.values() {
+                    let t = show_title(v);
+                    if !t.is_empty() {
+                        return t;
+                    }
+                }
+                String::new()
+            }
+            Value::Array(items) => items.iter().find_map(show_title).unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+    fn episode_from(item: &Value, fallback_artist: &str) -> Option<Track> {
+        let watch = item.get("onTap").and_then(|v| v.get("watchEndpoint")).or_else(|| {
+            item.get("overlay")?
+                .get("musicItemThumbnailOverlayRenderer")?
+                .get("content")?
+                .get("musicPlayButtonRenderer")?
+                .get("playNavigationEndpoint")?
+                .get("watchEndpoint")
+        })?;
+        let video_id = watch.get("videoId")?.as_str()?.to_owned();
+        let title = item.get("title").map(runs_text).unwrap_or_default();
+        if title.trim().is_empty() {
+            return None;
+        }
+        let artist = item
+            .get("secondTitle")
+            .map(runs_text)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| fallback_artist.to_owned());
+        let duration = item
+            .get("playbackProgress")
+            .and_then(|v| v.get("musicPlaybackProgressRenderer"))
+            .and_then(|v| v.get("durationText"))
+            .map(runs_text)
+            .and_then(|s| parse_duration(s.trim()))
+            .or_else(|| {
+                item.get("subtitle")
+                    .map(runs_text)
+                    .and_then(|s| s.split('·').find_map(|p| parse_duration(p.trim())))
+            });
+        Some(Track { video_id, title: title.trim().to_owned(), artist, duration_secs: duration, thumb: thumb_url(item) })
+    }
+    fn walk(value: &Value, fallback: &str, out: &mut Vec<Track>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(item) = map.get("musicMultiRowListItemRenderer") {
+                    if let Some(track) = episode_from(item, fallback) {
+                        if !out.iter().any(|t| t.video_id == track.video_id) {
+                            out.push(track);
+                        }
+                    }
+                    return;
+                }
+                for v in map.values() {
+                    walk(v, fallback, out);
+                }
+            }
+            Value::Array(items) => {
+                for v in items {
+                    walk(v, fallback, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let fallback = show_title(response);
+    let mut tracks = Vec::new();
+    walk(response, &fallback, &mut tracks);
+    tracks
 }
 
 /// Tracks from a WEB_REMIX search response (responsive list items wherever the shelves put them).
@@ -613,6 +840,53 @@ mod tests {
         assert_eq!(tracks[0].duration_secs, Some(213));
         assert_eq!(tracks[0].thumb, "https://img/big.jpg");
         assert_eq!(tracks[1].duration_secs, Some(47));
+    }
+
+    #[test]
+    fn continuation_token_both_envelopes() {
+        let page1 = json!({ "contents": { "sectionListRenderer": { "contents": [
+            { "musicShelfRenderer": { "contents": [] } },
+            { "continuationItemRenderer": { "continuationEndpoint": { "continuationCommand": { "token": "TOK1" } } } }
+        ] } } });
+        assert_eq!(continuation_token(&page1).as_deref(), Some("TOK1"));
+        let page2 = json!({ "continuationContents": { "sectionListContinuation": {
+            "contents": [], "continuations": [{ "nextContinuationData": { "continuation": "TOK2" } }]
+        } } });
+        assert_eq!(continuation_token(&page2).as_deref(), Some("TOK2"));
+        assert_eq!(continuation_token(&json!({ "contents": [] })), None);
+    }
+
+    #[test]
+    fn shows_parse_only_mpsp_rows() {
+        let mut item = list_item("ignored", "My Show", "Some Author", "x");
+        item["navigationEndpoint"] = json!({ "browseEndpoint": { "browseId": "MPSP123" } });
+        let response = json!({ "contents": { "sectionListRenderer": { "contents": [
+            { "musicShelfRenderer": { "contents": [item, list_item("v2", "Not A Show", "Nope", "1:00")] } }
+        ] } } });
+        let shows = parse_shows(&response);
+        assert_eq!(shows.len(), 1);
+        assert_eq!(shows[0].browse_id, "MPSP123");
+        assert_eq!(shows[0].title, "My Show");
+        assert!(shows[0].author.contains("Some Author"));
+    }
+
+    #[test]
+    fn show_episodes_parse_multiline_rows() {
+        let response = json!({
+            "header": { "musicResponsiveHeaderRenderer": { "title": { "runs": [{ "text": "The Show" }] } } },
+            "contents": [{ "musicMultiRowListItemRenderer": {
+                "title": { "runs": [{ "text": "Episode 1" }] },
+                "subtitle": { "runs": [{ "text": "1 hour ago" }] },
+                "onTap": { "watchEndpoint": { "videoId": "ep000000001" } },
+                "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [{ "url": "https://img/p.jpg" }] } } }
+            } }]
+        });
+        let tracks = parse_show_episodes(&response);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].video_id, "ep000000001");
+        assert_eq!(tracks[0].title, "Episode 1");
+        assert_eq!(tracks[0].artist, "The Show");
+        assert_eq!(tracks[0].thumb, "https://img/p.jpg");
     }
 
     #[test]

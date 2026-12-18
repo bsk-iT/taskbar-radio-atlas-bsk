@@ -103,7 +103,9 @@ enum Done {
     Expand(std::result::Result<Vec<Station>, String>),
     Logo(String, std::result::Result<Logo, String>),
     Outputs(std::result::Result<Vec<Output>, String>),
-    TrackSearch(Request, std::result::Result<Vec<taskbar_radio_atlas_bsk::yt::Track>, String>),
+    TrackSearch(Request, std::result::Result<taskbar_radio_atlas_bsk::yt::SearchPage, String>),
+    PodcastShows(std::result::Result<Vec<taskbar_radio_atlas_bsk::yt::PodcastShowRef>, String>),
+    PodcastShow(std::result::Result<Vec<taskbar_radio_atlas_bsk::yt::Track>, String>),
     Lyrics(String, Option<taskbar_radio_atlas_bsk::lyrics::LyricsHit>),
     PodcastFeed(std::result::Result<Vec<taskbar_radio_atlas_bsk::podcasts::Episode>, String>),
     LocalFiles(std::result::Result<Vec<Station>, String>),
@@ -186,6 +188,7 @@ enum TabAct {
     VideoRecent,
     Podcasts,
     Episodes,
+    PodcastSearch,
     PodRecent,
 }
 
@@ -1040,14 +1043,28 @@ impl App {
                         });
                         continue;
                     }
-                    if let Request::TrackSearch(_) = &request {
+                    if matches!(&request, Request::TrackSearch(_) | Request::TrackContinue(_) | Request::PodcastShows(_))
+                    {
                         let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
+                        let filter = if self.atlas.mode() == Mode::VideoSearch {
+                            taskbar_radio_atlas_bsk::yt::FILTER_VIDEOS
+                        } else {
+                            taskbar_radio_atlas_bsk::yt::FILTER_SONGS
+                        };
                         std::thread::spawn(move || {
-                            let result = match &request {
-                                Request::TrackSearch(text) => yt_client().search(text),
+                            let done = match &request {
+                                Request::TrackSearch(text) => {
+                                    Done::TrackSearch(request.clone(), yt_client().search_page(text, Some(filter)))
+                                }
+                                Request::TrackContinue(token) => {
+                                    Done::TrackSearch(request.clone(), yt_client().search_continuation(token))
+                                }
+                                Request::PodcastShows(text) => {
+                                    Done::PodcastShows(yt_client().search_podcast_shows(text))
+                                }
                                 _ => unreachable!(),
                             };
-                            let _ = tx.send(Done::TrackSearch(request, result));
+                            let _ = tx.send(done);
                             unsafe {
                                 let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
                             }
@@ -1073,7 +1090,7 @@ impl App {
                             Request::ByTag(tag) => client.by_tag(tag),
                             Request::ByLanguage(language) => client.by_language(language),
                             // Intercepted before this spawn; kept for exhaustiveness.
-                            Request::TrackSearch(_) => Ok(Vec::new()),
+                            Request::TrackSearch(_) | Request::TrackContinue(_) | Request::PodcastShows(_) => Ok(Vec::new()),
                             Request::SubsonicSearch(_) => Ok(Vec::new()),
                         };
                         let _ = tx.send(Done::Fetch(request, result));
@@ -1111,6 +1128,16 @@ impl App {
                     std::thread::spawn(move || {
                         let result = taskbar_radio_atlas_bsk::podcasts::fetch_feed(&url).map(|feed| feed.episodes);
                         let _ = tx.send(Done::PodcastFeed(result));
+                        unsafe {
+                            let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
+                        }
+                    });
+                }
+                Effect::FetchPodcastShow(browse_id) => {
+                    let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
+                    std::thread::spawn(move || {
+                        let result = yt_client().podcast_show_episodes(&browse_id);
+                        let _ = tx.send(Done::PodcastShow(result));
                         unsafe {
                             let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
                         }
@@ -1277,6 +1304,18 @@ impl App {
                     }
                     let effects = self.atlas.apply_track_search(request, result);
                     self.run_effects(effects);
+                }
+                Done::PodcastShows(result) => {
+                    if let Err(e) = &result {
+                        crate::diag::event("catalog", e);
+                    }
+                    self.atlas.apply_podcast_shows(result);
+                }
+                Done::PodcastShow(result) => {
+                    if let Err(e) = &result {
+                        crate::diag::event("catalog", e);
+                    }
+                    self.atlas.apply_podcast_show_episodes(result);
                 }
                 // A page that lands after close is dropped, like the original's closed check.
                 Done::Expand(_) if !self.opened => self.expanding = false,
@@ -1988,6 +2027,7 @@ impl App {
             UiMode::Podcast => vec![
                 ("Assinaturas", TabAct::Podcasts),
                 ("Episódios", TabAct::Episodes),
+                ("Buscar", TabAct::PodcastSearch),
                 ("Recentes", TabAct::PodRecent),
             ],
         }
@@ -2017,7 +2057,8 @@ impl App {
             },
             UiMode::Podcast => match self.atlas.mode() {
                 Mode::PodcastEpisodes => 1,
-                Mode::PodRecent => 2,
+                Mode::PodcastSearch => 2,
+                Mode::PodRecent => 3,
                 _ => 0,
             },
         }
@@ -2079,6 +2120,7 @@ impl App {
                         self.atlas.show_podcasts(subs)
                     }
                     Some(TabAct::Episodes) => self.atlas.show_episodes(),
+                    Some(TabAct::PodcastSearch) => self.atlas.show_podcast_search(),
                     Some(TabAct::PodRecent) => self.atlas.show_saved_kind(Mode::PodRecent, model::KIND_PODCAST),
                     None => Vec::new(),
                 };
@@ -2776,6 +2818,15 @@ impl App {
         c.fill(Rect::new(marker.x, l.tabs_bar.bottom() - 2.0, marker.w, 2.0), t.accent, 1.0);
         c.fill(Rect::new(0.0, l.tabs_bar.bottom() - 1.0, l.width, 1.0), t.foreground, 0.12);
 
+        // Filtered searches paginate: near the end of the list, fetch the next page (F13).
+        if matches!(self.atlas.mode(), Mode::TrackSearch | Mode::VideoSearch) && self.atlas.has_more() {
+            let total_h = self.atlas.display().len() as f32 * layout::ROW;
+            if self.scroll + l.list.h >= total_h - layout::ROW * 2.0 {
+                let effects = self.atlas.load_more();
+                self.run_effects(effects);
+            }
+        }
+
         // Station list, only the visible rows.
         let rows = self.atlas.display();
         let playing = self.status.station.as_ref().filter(|_| self.status.running).map_or("", |s| s.uuid.as_str());
@@ -2846,11 +2897,8 @@ impl App {
                 if self.hot(Hit::RowFavorite(i)) {
                     c.round(star, 4.0, t.hover_fill(), 1.0);
                 }
-                let (glyph, rgb, alpha) = if favorite {
-                    (glyph::STAR_FILLED, t.favorite, 1.0)
-                } else {
-                    (glyph::STAR, t.foreground, 0.72)
-                };
+                let (glyph, rgb, alpha) =
+                    if favorite { (glyph::STAR_FILLED, t.favorite, 1.0) } else { (glyph::STAR, t.foreground, 0.72) };
                 c.icon(star, glyph, &c.fonts.icon_small, rgb, alpha);
             }
         }

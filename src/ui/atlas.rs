@@ -46,6 +46,8 @@ pub enum Mode {
     TrackRecent,
     VideoRecent,
     PodRecent,
+    /// Podcast discovery (F13): show rows (`podshow:<browseId>`) or one show's episode tracks.
+    PodcastSearch,
 }
 
 /// A browse row: `tag:<name>` / `lang:<name>` uuid, display name carries the station count.
@@ -71,6 +73,10 @@ pub enum Request {
     ByTag(String),
     ByLanguage(String),
     TrackSearch(String),
+    /// Next filtered-search page by continuation token (F13).
+    TrackContinue(String),
+    /// Podcast show discovery by query (F13).
+    PodcastShows(String),
     SubsonicSearch(String),
 }
 
@@ -94,6 +100,8 @@ pub enum Effect {
     PlayTracks(Vec<crate::yt::Track>, usize),
     /// Fetch one podcast feed by URL.
     FetchPodcast(String),
+    /// Fetch one podcast show's episodes by browse id (F13 discovery).
+    FetchPodcastShow(String),
     /// Play `episodes[index]` with those episodes as the podcast queue.
     PlayPodcasts(Vec<crate::podcasts::Episode>, usize),
     /// Play `songs[index]` with those songs as the Subsonic queue.
@@ -137,6 +145,9 @@ pub struct Atlas {
     songs: Vec<crate::subsonic::Song>,
     /// Favorites/recent filtered by slot kind behind the per-mode saved tabs (F13).
     filtered: Vec<Station>,
+    /// Continuation token of the current filtered search, when another page exists (F13).
+    search_cont: Option<String>,
+    loading_more: bool,
 }
 
 impl Atlas {
@@ -259,6 +270,13 @@ impl Atlas {
             Mode::TrackRecent => "Nenhuma música ouvida ainda.".into(),
             Mode::VideoRecent => "Nenhum vídeo assistido ainda.".into(),
             Mode::PodRecent => "Nenhum episódio ouvido ainda.".into(),
+            Mode::PodcastSearch => {
+                if self.search.trim().is_empty() {
+                    "Digite o nome do podcast para descobrir.".into()
+                } else {
+                    "Nenhum podcast encontrado.".into()
+                }
+            }
             Mode::Trending => "Nenhuma estação em alta agora.".into(),
             Mode::Tags => "Sem gêneros no diretório.".into(),
             Mode::Languages => "Sem idiomas no diretório.".into(),
@@ -391,6 +409,15 @@ impl Atlas {
             self.songs.get(index)?;
             return Some(Effect::PlaySubsonic(self.songs.clone(), index));
         }
+        if self.mode() == Mode::PodcastSearch {
+            let station = self.selected_station()?;
+            if let Some(browse_id) = station.uuid.strip_prefix("podshow:") {
+                return Some(Effect::FetchPodcastShow(browse_id.to_owned()));
+            }
+            let index = self.selected?;
+            self.tracks.get(index)?;
+            return Some(Effect::PlayTracks(self.tracks.clone(), index));
+        }
         if matches!(self.mode(), Mode::TrackSearch | Mode::VideoSearch) {
             let index = self.selected?;
             self.tracks.get(index)?;
@@ -485,7 +512,7 @@ impl Atlas {
             return self.search_videos(text);
         }
         if matches!(self.mode(), Mode::Podcasts | Mode::PodcastEpisodes | Mode::PodRecent) {
-            return Vec::new();
+            return self.search_podcast_shows(text);
         }
         let (ok, mut effects) = self.preview_search(text);
         if ok {
@@ -550,13 +577,15 @@ impl Atlas {
         }
     }
 
-    /// Track-search completion (separate from fetch_done: the payload is tracks, not stations).
+    /// Track-search completion (separate from fetch_done: the payload is a page, not stations).
+    /// A `TrackContinue` page appends, deduped by video id ("shows everything, gradually", F13).
     pub fn apply_track_search(
         &mut self,
         request: Request,
-        result: Result<Vec<crate::yt::Track>, String>,
+        result: Result<crate::yt::SearchPage, String>,
     ) -> Vec<Effect> {
         self.fetching = None;
+        self.loading_more = false;
         if let Some(queued) = self.queued.take() {
             if self.still_wanted(&queued) {
                 return self.start_fetch(queued).into_iter().collect();
@@ -566,13 +595,27 @@ impl Atlas {
         if !self.still_wanted(&request) {
             return Vec::new();
         }
-        let mode = if self.mode() == Mode::VideoSearch { Mode::VideoSearch } else { Mode::TrackSearch };
+        let mode = match self.mode() {
+            Mode::VideoSearch => Mode::VideoSearch,
+            Mode::PodcastSearch => Mode::PodcastSearch,
+            _ => Mode::TrackSearch,
+        };
+        let append = matches!(request, Request::TrackContinue(_));
         match result {
-            Ok(tracks) => {
-                self.tracks = tracks.clone();
-                let mut rows: Vec<Station> = tracks.iter().map(crate::yt::Track::to_station).collect();
+            Ok(page) => {
+                self.search_cont = page.continuation;
+                if append {
+                    for track in page.tracks {
+                        if !self.tracks.iter().any(|t| t.video_id == track.video_id) {
+                            self.tracks.push(track);
+                        }
+                    }
+                } else {
+                    self.tracks = page.tracks.clone();
+                }
+                let mut rows: Vec<Station> = self.tracks.iter().map(crate::yt::Track::to_station).collect();
                 if mode == Mode::VideoSearch {
-                    for (row, track) in rows.iter_mut().zip(&tracks) {
+                    for (row, track) in rows.iter_mut().zip(&self.tracks) {
                         row.uuid = format!("vid:{}", track.video_id);
                     }
                 }
@@ -580,10 +623,98 @@ impl Atlas {
             }
             Err(e) => {
                 self.fetch_error = e;
-                self.set_list(mode, Vec::new(), false);
+                self.search_cont = None;
+                if !append {
+                    self.tracks.clear();
+                    self.set_list(mode, Vec::new(), false);
+                }
             }
         }
         Vec::new()
+    }
+
+    /// Whether the current filtered search has another page (F13).
+    pub fn has_more(&self) -> bool {
+        self.search_cont.is_some()
+    }
+
+    /// Fetch the next search page when the list nears its end (F13).
+    pub fn load_more(&mut self) -> Vec<Effect> {
+        if self.loading_more || self.fetching.is_some() {
+            return Vec::new();
+        }
+        let Some(token) = self.search_cont.clone() else { return Vec::new() };
+        self.loading_more = true;
+        self.start_fetch(Request::TrackContinue(token)).into_iter().collect()
+    }
+
+    /// Open the podcast discovery tab: reuse the box text when there is one (F13).
+    pub fn show_podcast_search(&mut self) -> Vec<Effect> {
+        self.queued = None;
+        self.restore_playing_country();
+        self.fetch_error.clear();
+        if self.search.trim().is_empty() {
+            self.search_cont = None;
+            self.set_list(Mode::PodcastSearch, Vec::new(), false);
+            Vec::new()
+        } else {
+            let text = self.search.clone();
+            self.search_podcast_shows(&text)
+        }
+    }
+
+    fn search_podcast_shows(&mut self, text: &str) -> Vec<Effect> {
+        let query = text.trim().to_owned();
+        if query.is_empty() {
+            return self.show_podcast_search();
+        }
+        self.search = text.to_owned();
+        self.fetch_error.clear();
+        self.search_cont = None;
+        if self.mode() != Mode::PodcastSearch {
+            self.set_list(Mode::PodcastSearch, Vec::new(), false);
+        }
+        self.start_fetch(Request::PodcastShows(query)).into_iter().collect()
+    }
+
+    /// Show-search completion: rows are `podshow:<browseId>` pseudo-stations (F13).
+    pub fn apply_podcast_shows(&mut self, result: Result<Vec<crate::yt::PodcastShowRef>, String>) {
+        self.fetching = None;
+        match result {
+            Ok(shows) => {
+                let rows = shows
+                    .iter()
+                    .map(|show| Station {
+                        uuid: format!("podshow:{}", show.browse_id),
+                        name: show.title.clone(),
+                        url: show.browse_id.clone(),
+                        favicon: show.thumb.clone(),
+                        tags: show.author.clone(),
+                        ..Default::default()
+                    })
+                    .collect();
+                self.set_list(Mode::PodcastSearch, rows, false);
+            }
+            Err(e) => {
+                self.fetch_error = e;
+                self.set_list(Mode::PodcastSearch, Vec::new(), false);
+            }
+        }
+    }
+
+    /// One show's episodes as tracks in the discovery list (F13).
+    pub fn apply_podcast_show_episodes(&mut self, result: Result<Vec<crate::yt::Track>, String>) {
+        match result {
+            Ok(tracks) => {
+                self.tracks = tracks;
+                let rows = self.tracks.iter().map(crate::yt::Track::to_station).collect();
+                self.set_list(Mode::PodcastSearch, rows, true);
+            }
+            Err(e) => {
+                self.fetch_error = e;
+                self.set_list(Mode::PodcastSearch, Vec::new(), false);
+            }
+        }
     }
 
     /// Open the lyrics surface for whatever is playing (lines arrive via `apply_lyrics`).
