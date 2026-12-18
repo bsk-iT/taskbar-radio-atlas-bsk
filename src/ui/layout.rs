@@ -361,22 +361,27 @@ mod tests {
     #[test]
     fn lettering_row_keeps_the_globe_and_list_sizes() {
         // 640 without the row: globe 230.4, list = whatever was left; the row adds exactly 36.
-        let l = Layout::new(420.0, 676.0, &[40.0, 60.0, 50.0], 70.0, false);
+        let l = Layout::new(420.0, 676.0, &[40.0, 60.0, 50.0], 70.0, false, &[30.0, 30.0, 30.0, 30.0], 180.0);
         assert!((l.map.h - 640.0 * 0.36).abs() < 0.01);
         assert_eq!(l.header.h, CONTROL + EDGE * 2.0 + TITLE_H + SM);
     }
 
     #[test]
     fn lettering_rows_align_and_fit_the_header() {
-        assert!(LOGO_ROWS.iter().all(|row| row.len() == LOGO_ROWS[0].len()));
-        let l = Layout::new(420.0, 676.0, &[40.0, 60.0, 50.0], 70.0, false);
-        assert!(l.title.right() <= l.random.right() && l.title.bottom() < l.search.y);
+        for word in ["BSK RADIO", "BSK MUSIC", "BSK VIDEO", "BSK PODCAST"] {
+            let rows = logo_rows(word);
+            assert!(rows.iter().all(|row| row.len() == rows[0].len()), "{word}");
+            assert!(rows.iter().any(|row| row.contains('X')), "{word}");
+        }
+        let l = Layout::new(420.0, 676.0, &[40.0, 60.0, 50.0], 70.0, false, &[30.0, 30.0, 30.0, 30.0], 180.0);
+        assert!(l.title.right() + MD <= l.modes[0].x && l.title.bottom() < l.search.y);
+        assert_eq!(l.modes.len(), 4);
         assert_eq!(l.search.bottom() + EDGE, l.header.bottom());
     }
 
     #[test]
     fn stacks_globe_tabs_list_and_player() {
-        let l = Layout::new(420.0, 640.0, &[40.0, 60.0, 50.0], 70.0, false);
+        let l = Layout::new(420.0, 640.0, &[40.0, 60.0, 50.0], 70.0, false, &[30.0, 30.0, 30.0, 30.0], 180.0);
         assert_eq!(l.map.y, l.header.bottom());
         assert_eq!(l.tabs_bar.y, l.map.bottom());
         assert_eq!(l.list.y, l.tabs_bar.bottom());
@@ -384,12 +389,12 @@ mod tests {
         assert_eq!(l.player.bottom(), 640.0);
         assert!(l.globe.h >= 160.0 - EDGE * 2.0 && l.list.h >= ROW * 2.0);
         // A short panel keeps the list over the globe.
-        let l = Layout::new(420.0, 480.0, &[40.0, 60.0, 50.0], 70.0, true);
+        let l = Layout::new(420.0, 480.0, &[40.0, 60.0, 50.0], 70.0, true, &[30.0, 30.0, 30.0, 30.0], 180.0);
         assert!(l.list.h >= ROW * 2.0 - 0.5);
         assert_eq!(l.row_at(l.list.y + 10.0, ROW * 2.0, 10), Some(2));
         assert_eq!(l.row_at(l.list.y + 10.0, 0.0, 0), None);
         // Too short for the globe: it and its captions go, nothing lands in the header.
-        let l = Layout::new(420.0, 264.0, &[40.0, 60.0, 50.0], 70.0, false);
+        let l = Layout::new(420.0, 264.0, &[40.0, 60.0, 50.0], 70.0, false, &[30.0, 30.0, 30.0, 30.0], 180.0);
         assert_eq!(l.map.h, 0.0);
         assert!(l.globe.w == 0.0 && l.hint.w == 0.0 && l.count.w == 0.0);
         assert_eq!(l.tabs_bar.y, l.header.bottom());
@@ -398,7 +403,7 @@ mod tests {
 
     #[test]
     fn output_menu_stays_inside_the_panel() {
-        let l = Layout::new(420.0, 640.0, &[40.0, 60.0, 50.0], 70.0, true);
+        let l = Layout::new(420.0, 640.0, &[40.0, 60.0, 50.0], 70.0, true, &[30.0, 30.0, 30.0, 30.0], 180.0);
         let (menu, list) = l.output_menu(40);
         assert!(menu.x >= 0.0 && menu.right() <= 420.0 && menu.y >= l.body.y);
         assert!(menu.bottom() <= l.output.y);
