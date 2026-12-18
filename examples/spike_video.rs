@@ -45,39 +45,45 @@ fn probe(path: &str) {
     let frame64 = unsafe { native.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(0);
     let width = (frame64 >> 32) as u32;
     let height = (frame64 & 0xFFFF_FFFF) as u32;
-    let out = match unsafe { MFCreateMediaType() } {
-        Ok(o) => o,
-        Err(e) => {
-            println!("VPROBE create_out=ERR {}", hr(e));
-            return;
+    let ratio = unsafe { native.GetUINT64(&MF_MT_FRAME_RATE) }.unwrap_or(0);
+    println!("VPROBE native {width}x{height} framerate64={ratio:016X}");
+    // Subtype candidates: windows crate's MFVideoFormat_RGB32 is 0x16-... (wrong here);
+    // real-world RGB32 subtypes are 'BGR2' (0x32324742) / 'BGRX' (0x58524742). Try each.
+    let tail = [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71];
+    let candidates = [
+        GUID::from_values(0x3232_4742, 0x0000, 0x0010, tail),
+        GUID::from_values(0x5852_4742, 0x0000, 0x0010, tail),
+        MFVideoFormat_RGB32,
+    ];
+    let mut accepted = None;
+    for (ci, subtype) in candidates.iter().enumerate() {
+        let Ok(out) = unsafe { MFCreateMediaType() } else { continue };
+        unsafe {
+            let _ = out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+            let _ = out.SetGUID(&MF_MT_SUBTYPE, subtype);
+            let _ = out.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64);
+            if ratio != 0 {
+                let _ = out.SetUINT64(&MF_MT_FRAME_RATE, ratio);
+            }
+            let _ = out.SetUINT32(&MF_MT_INTERLACE_MODE, 2); // progressive
+            let _ = out.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+            let _ = out.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1);
+            let _ = out.SetUINT32(&MF_MT_SAMPLE_SIZE, width.saturating_mul(height).saturating_mul(4));
+            let _ = out.SetUINT32(&MF_MT_DEFAULT_STRIDE, (-((width as i32) * 4)) as u32);
+            let _ = out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1);
         }
-    };
-    // The windows crate's MFVideoFormat_RGB32 (0x16-...) is wrong in this version; build 'BGR2' by hand.
-    let rgb32 =
-        GUID::from_values(0x3232_4742, 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]);
-    println!("VPROBE rgb32_guid={} manual={}", guid_short(&MFVideoFormat_RGB32), guid_short(&rgb32));
-    // Full type recipe (the minimal one was rejected even with the right GUID).
-    unsafe {
-        let _ = out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
-        let _ = out.SetGUID(&MF_MT_SUBTYPE, &rgb32);
-        let _ = out.SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64);
-        let ratio = native.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0);
-        if ratio != 0 {
-            let _ = out.SetUINT64(&MF_MT_FRAME_RATE, ratio);
+        match unsafe { reader.SetCurrentMediaType(video, None, &out) } {
+            Ok(()) => {
+                println!("VPROBE set_rgb32=OK candidate={ci} subtype={}", guid_short(subtype));
+                accepted = Some(ci);
+                break;
+            }
+            Err(e) => println!("VPROBE candidate={ci} subtype={} ERR {}", guid_short(subtype), hr(e)),
         }
-        let _ = out.SetUINT32(&MF_MT_INTERLACE_MODE, 2); // progressive
-        let _ = out.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-        let _ = out.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1);
-        let _ = out.SetUINT32(&MF_MT_SAMPLE_SIZE, width.saturating_mul(height).saturating_mul(4));
-        let _ = out.SetUINT32(&MF_MT_DEFAULT_STRIDE, (-((width as i32) * 4)) as u32);
-        let _ = out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1);
     }
-    match unsafe { reader.SetCurrentMediaType(video, None, &out) } {
-        Ok(()) => println!("VPROBE set_rgb32=OK {width}x{height}"),
-        Err(e) => {
-            println!("VPROBE set_rgb32=ERR {}", hr(e));
-            return;
-        }
+    if accepted.is_none() {
+        println!("VPROBE set_rgb32=ALL_FAIL");
+        return;
     }
     for n in 0..5 {
         match unsafe { read_frame(&reader, video) } {
