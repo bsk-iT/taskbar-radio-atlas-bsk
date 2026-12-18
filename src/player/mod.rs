@@ -1402,7 +1402,7 @@ unsafe fn negotiate_video(mft: &IMFTransform) -> Result<(Planar, u32, u32, usize
 
 unsafe fn setup_video(reader: &IMFSourceReader) -> Option<VideoPipe> {
     let fail = |e: String| {
-        crate::diag::event("player", &format!("video setup: {e}"));
+        eprintln!("video setup: {e}");
         None
     };
     let index = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -1699,7 +1699,7 @@ unsafe fn play_reader(
         control.settings.position_secs.store((ts / 10_000_000).max(0) as u64, Relaxed);
         if let Some(pipe) = video_pipe.as_mut() {
             if let Err(e) = pipe.feed(&reader, id, ts, events) {
-                crate::diag::event("player", &format!("video: {e}"));
+                eprintln!("video: {e}");
                 video_pipe = None;
             }
         }
