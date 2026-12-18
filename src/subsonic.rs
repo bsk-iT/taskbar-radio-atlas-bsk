@@ -227,6 +227,10 @@ pub fn b64_decode(text: &str) -> Option<Vec<u8>> {
     for _ in 0..pad {
         out.pop();
     }
+    // Canonical form only: re-encoding must reproduce the input (zero trailing pad bits).
+    if b64_encode(&out) != text {
+        return None;
+    }
     Some(out)
 }
 
@@ -360,6 +364,7 @@ mod tests {
         assert_eq!(b64_decode("QQ==QQ"), None);
         assert_eq!(b64_decode("Q==="), None);
         assert_eq!(b64_decode("QQ==").unwrap(), b"A");
+        assert_eq!(b64_decode("QR=="), None);
         assert_eq!(b64_decode("QUI=").unwrap(), b"AB");
     }
 

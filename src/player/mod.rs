@@ -1056,22 +1056,20 @@ fn download_ranges(
     allow_private: bool,
     reresolve: &mut dyn FnMut() -> Result<String, String>,
 ) -> Result<(), String> {
-    let mut reresolves = 0u32;
-    // googlevideo answers a bare full GET (even open-ended Range) with 403; bounded Range
-    // chunks are what its adaptive URLs are minted for. Download in 4 MiB ranges to a temp file.
-    use std::io::Write;
-    // googlevideo 403s long ranges on these URLs (CI sweeps: 512 KiB at offset 0 passes,
-    // at offset >0 only small ranges do); 64 KiB chunks are the proven-safe size.
-    const SMALL: u64 = 64 * 1024;
+    // googlevideo 403s long ranges (CI sweeps: 512 KiB at offset 0 passes, at offset >0 only
+    // small ranges do); 64 KiB is the proven-safe size. Bodies are streamed to disk in pieces,
+    // so a server that ignores Range (200 full body) works too — no per-response size ceiling.
+    use std::io::{Read, Seek, SeekFrom, Write};
     const CHUNK: u64 = 64 * 1024;
+    const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
     let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    // First range stays small: an end past EOF earns a 403 from this CDN. Its Content-Range
-    // teaches the total size, and later ranges are clamped to it.
     let mut offset = 0u64;
     let mut total: Option<u64> = None;
-    loop {
-        let want = if total.is_none() { SMALL } else { CHUNK };
-        let end = (offset + want).min(total.unwrap_or(u64::MAX));
+    let mut reresolves = 0u32;
+    'chunks: loop {
+        // First range stays small: an end past EOF earns a 403 from googlevideo. Its
+        // Content-Range teaches the total size, and later ranges are clamped to it.
+        let end = (offset + CHUNK).min(total.unwrap_or(u64::MAX));
         let mut headers = base_headers.to_vec();
         headers.push(("Range".to_owned(), format!("bytes={offset}-{}", end - 1)));
         let opts = net::Options {
@@ -1086,45 +1084,80 @@ fn download_ranges(
         // The CDN 403s after ~1 MiB of sequential ranges on one signed URL (session/burst
         // limit): back off and retry the same chunk; the caller re-resolves on lasting failure.
         let mut retries = 0u32;
-        let response = 'retry: loop {
-            let response = net::get(url.as_str(), &opts).map_err(|e| e.to_string())?;
-            if matches!(response.status, 200 | 206) || !matches!(response.status, 403 | 429) {
-                break response;
-            }
-            retries += 1;
-            if retries > 4 {
-                // Signed URLs hit a byte/session ceiling mid-file: mint a fresh one and resume.
-                if reresolves >= 6 {
-                    let _ = std::fs::remove_file(path);
-                    return Err(format!("HTTP {}", response.status));
+        let mut stream = 'retry: loop {
+            match net::open(url.as_str(), &opts) {
+                Ok(stream) if matches!(stream.status, 200 | 206) => break stream,
+                Ok(stream) if stream.status == 416 && offset > 0 => break 'chunks,
+                Ok(stream) if matches!(stream.status, 403 | 429) => {
+                    retries += 1;
+                    if retries > 4 {
+                        // Signed URLs hit a byte/session ceiling mid-file: mint a fresh one and resume.
+                        if reresolves >= 6 {
+                            let _ = std::fs::remove_file(path);
+                            return Err(format!("HTTP {}", stream.status));
+                        }
+                        reresolves += 1;
+                        *url = reresolve()?;
+                        retries = 0;
+                        continue 'retry;
+                    }
+                    thread::sleep(Duration::from_millis(200 << (retries - 1)));
                 }
-                reresolves += 1;
-                *url = reresolve()?;
-                retries = 0;
-                continue 'retry;
+                Ok(stream) => {
+                    let _ = std::fs::remove_file(path);
+                    return Err(format!("HTTP {}", stream.status));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(path);
+                    return Err(e.to_string());
+                }
             }
-            thread::sleep(Duration::from_millis(200 << (retries - 1)));
         };
-        if !matches!(response.status, 200 | 206) {
-            let _ = std::fs::remove_file(path);
-            return Err(format!("HTTP {}", response.status));
-        }
         if total.is_none() {
-            total = response
+            total = stream
                 .headers
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("content-range"))
                 .and_then(|(_, value)| value.rsplit('/').next())
                 .and_then(|n| n.trim().parse::<u64>().ok());
         }
-        let done = response.status == 200 || total.is_some_and(|t| offset + response.body.len() as u64 >= t);
-        if response.status == 200 && offset > 0 {
-            break; // server ignored Range and resent the whole body; already complete on disk
+        if stream.status == 200 {
+            // Server ignored Range: rewind and stream the whole body as-is.
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            file.set_len(0).map_err(|e| e.to_string())?;
+            offset = 0;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = stream.reader.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                offset += n as u64;
+                if offset > MAX_BYTES {
+                    let _ = std::fs::remove_file(path);
+                    return Err("arquivo maior que 4 GiB".into());
+                }
+            }
+            break 'chunks;
         }
-        file.write_all(&response.body).map_err(|e| e.to_string())?;
-        offset += response.body.len() as u64;
-        if done || offset > 256 * 1024 * 1024 {
-            break;
+        let mut remaining = end - offset;
+        let mut buf = [0u8; 16 * 1024];
+        while remaining > 0 {
+            let n = stream.reader.read(&mut buf[..(remaining.min(buf.len() as u64)) as usize]).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            remaining -= n as u64;
+            offset += n as u64;
+        }
+        if offset > MAX_BYTES {
+            let _ = std::fs::remove_file(path);
+            return Err("arquivo maior que 4 GiB".into());
+        }
+        if remaining > 0 || total.is_some_and(|t| offset >= t) {
+            break 'chunks;
         }
     }
     Ok(())

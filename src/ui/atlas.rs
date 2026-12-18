@@ -469,11 +469,16 @@ impl Atlas {
         result: Result<Vec<crate::yt::Track>, String>,
     ) -> Vec<Effect> {
         self.fetching = None;
+        if let Some(queued) = self.queued.take() {
+            if self.still_wanted(&queued) {
+                return self.start_fetch(queued).into_iter().collect();
+            }
+            return Vec::new();
+        }
         if !self.still_wanted(&request) {
             return Vec::new();
         }
         match result {
-            Ok(tracks) => {
                 self.tracks = tracks.clone();
                 let rows = tracks.iter().map(crate::yt::Track::to_station).collect();
                 self.set_list(Mode::TrackSearch, rows, true);
@@ -483,7 +488,7 @@ impl Atlas {
                 self.set_list(Mode::TrackSearch, Vec::new(), false);
             }
         }
-        self.drain_queued()
+        Vec::new()
     }
 
     /// Open the lyrics surface for whatever is playing (lines arrive via `apply_lyrics`).
@@ -640,11 +645,16 @@ impl Atlas {
         result: Result<Vec<crate::subsonic::Song>, String>,
     ) -> Vec<Effect> {
         self.fetching = None;
+        if let Some(queued) = self.queued.take() {
+            if self.still_wanted(&queued) {
+                return self.start_fetch(queued).into_iter().collect();
+            }
+            return Vec::new();
+        }
         if !self.still_wanted(&request) {
             return Vec::new();
         }
         match result {
-            Ok(songs) => {
                 self.songs = songs.clone();
                 let rows = songs.iter().map(crate::subsonic::Song::to_station).collect();
                 self.set_list(Mode::SubsonicSearch, rows, false);
@@ -654,7 +664,7 @@ impl Atlas {
                 self.set_list(Mode::SubsonicSearch, Vec::new(), false);
             }
         }
-        self.drain_queued()
+        Vec::new()
     }
 
     pub fn browse_country(&mut self, code: &str, name: &str) -> Vec<Effect> {
@@ -749,13 +759,6 @@ impl Atlas {
         self.fetch_error.clear();
         self.fetching = Some(request.clone());
         Some(Effect::Fetch(request))
-    }
-
-    fn drain_queued(&mut self) -> Vec<Effect> {
-        match self.queued.take() {
-            Some(request) => self.start_fetch(request).into_iter().collect(),
-            None => Vec::new(),
-        }
     }
 
     fn still_wanted(&self, request: &Request) -> bool {
