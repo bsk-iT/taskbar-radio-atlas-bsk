@@ -3,6 +3,8 @@
 //! from the reader -> video decoder MFT -> NV12 frames (app converts NV12->RGB in Rust).
 //! Usage: spike_video <file> — CI feeds an ffmpeg-generated muxed test.mp4.
 
+use std::mem::ManuallyDrop;
+
 use windows::core::{Error, GUID, HSTRING, PCWSTR, PROPVARIANT};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -161,27 +163,29 @@ fn probe(path: &str) {
         }
         // Drain outputs after each input (sync MFT, decoder may need several inputs first).
         loop {
-            let _ = unsafe { out_buffer.SetCurrentLength(0) };
-            let mut out = MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: ManuallyDrop::new(if own { Some(out_sample.clone()) } else { None }),
-                dwStatus: 0,
-                pEvents: ManuallyDrop::new(None),
-            };
-            let mut produced = 0u32;
-            match unsafe { mft.ProcessOutput(0, 1, &mut out, &mut produced) } {
+            let mut out = MFT_OUTPUT_DATA_BUFFER::default();
+            if own {
+                let _ = unsafe { out_buffer.SetCurrentLength(0) };
+                out.pSample = ManuallyDrop::new(Some(out_sample.clone()));
+            }
+            let mut status = 0u32;
+            let result = unsafe { mft.ProcessOutput(0, std::slice::from_mut(&mut out), &mut status) };
+            let produced = ManuallyDrop::take(&mut out.pSample);
+            drop(ManuallyDrop::take(&mut out.pEvents));
+            match result {
                 Ok(()) => {}
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    println!("VPROBE stream_change (renegotiate not in spike)");
+                    return;
+                }
                 Err(e) => {
                     println!("VPROBE process_output=ERR {} frames={frames}", hr(e));
                     return;
                 }
             }
-            if produced == 0 {
-                break;
-            }
-            let produced_sample = out.pSample.clone();
-            let buffer = match unsafe { produced_sample.ConvertToContiguousBuffer() } {
+            let Some(produced) = produced else { break };
+            let buffer = match unsafe { produced.ConvertToContiguousBuffer() } {
                 Ok(b) => b,
                 Err(e) => {
                     println!("VPROBE frame_buffer=ERR {}", hr(e));
