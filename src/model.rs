@@ -295,6 +295,30 @@ pub struct TrackParts {
     pub title: String,
 }
 
+/// Slot kinds by uuid shape: plain 11-char video ids are music tracks, `vid:` marks videos.
+pub const KIND_RADIO: u8 = 0;
+pub const KIND_TRACK: u8 = 1;
+pub const KIND_VIDEO: u8 = 2;
+pub const KIND_PODCAST: u8 = 3;
+pub const KIND_FILE: u8 = 4;
+pub const KIND_SUBSONIC: u8 = 5;
+
+pub fn slot_kind(uuid: &str) -> u8 {
+    if uuid.starts_with("pod:") {
+        KIND_PODCAST
+    } else if uuid.starts_with("subsonic:") {
+        KIND_SUBSONIC
+    } else if uuid.starts_with("file:") {
+        KIND_FILE
+    } else if uuid.starts_with("vid:") {
+        KIND_VIDEO
+    } else if uuid.len() == 11 && !uuid.contains(':') {
+        KIND_TRACK
+    } else {
+        KIND_RADIO
+    }
+}
+
 pub fn track_parts(raw_title: &str, station_name: &str) -> TrackParts {
     let cleaned = clean_text(raw_title);
     let mut title = cleaned.trim_start_matches(|c: char| c.is_whitespace() || ":|-–—·".contains(c)).trim();

@@ -82,6 +82,8 @@ pub struct State {
     pub podcast_progress: Vec<crate::podcasts::PodcastProgress>,
     /// Local music folder for the file scan (empty = unset).
     pub music_dir: String,
+    /// Panel UI mode (0 radio, 1 music, 2 video, 3 podcasts); remembered between sessions.
+    pub ui_mode: u8,
     /// Configured Subsonic server (base + user; the secret stays DPAPI-protected, never plain).
     pub subsonic: Option<crate::subsonic::Config>,
     pub subsonic_secret: String,
@@ -349,6 +351,16 @@ impl StateStore {
         })
     }
 
+    pub fn set_ui_mode(&self, mode: u8) -> Result<State, StateError> {
+        if mode > 3 {
+            return Err(StateError::InvalidInput("invalid ui mode"));
+        }
+        self.update(|data| {
+            data.insert("uiMode".into(), json!(mode));
+            Ok(())
+        })
+    }
+
     pub fn set_output(&self, output: &str) -> Result<State, StateError> {
         if !valid_output(output) {
             return Err(StateError::InvalidInput("invalid audio output"));
@@ -518,6 +530,13 @@ impl StateStore {
                     name
                 } else {
                     return Err(self.invalid());
+                }
+            },
+            ui_mode: match data.get("uiMode") {
+                None | Some(Value::Null) => 0,
+                Some(value) => {
+                    let mode = value.as_u64().filter(|n| *n < 4).ok_or_else(|| self.invalid())?;
+                    mode as u8
                 }
             },
         })

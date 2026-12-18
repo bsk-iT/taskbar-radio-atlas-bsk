@@ -103,7 +103,9 @@ enum Done {
     Expand(std::result::Result<Vec<Station>, String>),
     Logo(String, std::result::Result<Logo, String>),
     Outputs(std::result::Result<Vec<Output>, String>),
-    TrackSearch(Request, std::result::Result<Vec<taskbar_radio_atlas_bsk::yt::Track>, String>),
+    TrackSearch(Request, std::result::Result<taskbar_radio_atlas_bsk::yt::SearchPage, String>),
+    PodcastShows(std::result::Result<Vec<taskbar_radio_atlas_bsk::yt::PodcastShowRef>, String>),
+    PodcastShow(std::result::Result<Vec<taskbar_radio_atlas_bsk::yt::Track>, String>),
     Lyrics(String, Option<taskbar_radio_atlas_bsk::lyrics::LyricsHit>),
     PodcastFeed(std::result::Result<Vec<taskbar_radio_atlas_bsk::podcasts::Episode>, String>),
     LocalFiles(std::result::Result<Vec<Station>, String>),
@@ -117,6 +119,7 @@ enum Hit {
     Random,
     Globe,
     Tab(usize),
+    ModeSeg(usize),
     Row(usize),
     RowFavorite(usize),
     Scrollbar,
@@ -132,6 +135,61 @@ enum Hit {
     Output,
     OutputRow(usize),
     Menu,
+}
+
+/// Panel UI mode (F13 shape): radio stations, music tracks, videos, podcasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UiMode {
+    Radio = 0,
+    Music = 1,
+    Video = 2,
+    Podcast = 3,
+}
+
+impl UiMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Music,
+            2 => Self::Video,
+            3 => Self::Podcast,
+            _ => Self::Radio,
+        }
+    }
+    fn from_index(i: usize) -> Self {
+        Self::from_u8(i.min(3) as u8)
+    }
+    fn word(self) -> &'static str {
+        match self {
+            Self::Radio => "BSK RADIO",
+            Self::Music => "BSK MUSIC",
+            Self::Video => "BSK VIDEO",
+            Self::Podcast => "BSK PODCAST",
+        }
+    }
+}
+
+const MODE_LABELS: [&str; 4] = ["RÁDIO", "MÚSICA", "VÍDEO", "PODCASTS"];
+
+/// One tab of the current UI mode, mapped to its atlas activation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabAct {
+    World,
+    Trending,
+    Tags,
+    Languages,
+    Favorites,
+    Recent,
+    TrackSearch,
+    VideoSearch,
+    Lyrics,
+    TrackFavorites,
+    TrackRecent,
+    VideoFavorites,
+    VideoRecent,
+    Podcasts,
+    Episodes,
+    PodcastSearch,
+    PodRecent,
 }
 
 /// Keyboard focus order for Tab (Qt's focus chain in the original). `None` in `App::focus`
@@ -196,6 +254,8 @@ struct App {
     target: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     logo_bitmap: Option<ID2D1Bitmap>,
+    video_bitmap: Option<ID2D1Bitmap>,
+    video_frame_key: usize,
     painter: GlobePainter,
     fonts: Rc<Fonts>,
     globe: Globe,
@@ -212,6 +272,9 @@ struct App {
     recorded: String,
     clicked: String,
     player_error: String,
+    err_expanded: bool,
+    ui_mode: UiMode,
+    logo_rows: Vec<String>,
     volume: u8,
     volume_pending: bool,
     outputs: Vec<Output>,
@@ -430,13 +493,18 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
     globe.set_drag_threshold(GetSystemMetrics(SM_CXDRAG) as f64 * 96.0 / dpi as f64);
     let (tx, rx) = mpsc::channel();
     let mut atlas = Atlas::new();
-    match saved {
+    let ui_mode_idx = match saved {
         Some(Ok(state)) => {
+            let idx = state.ui_mode;
             atlas.apply_mixes(model::derive_mixes(&state.history, epoch_secs()));
-            atlas.apply_state(state)
+            atlas.apply_state(state);
+            idx
         }
-        Some(Err(_)) | None => atlas.local_error = "Não foi possível carregar as estações salvas".into(),
-    }
+        Some(Err(_)) | None => {
+            atlas.local_error = "Não foi possível carregar as estações salvas".into();
+            0
+        }
+    };
     let theme = Theme::system();
     let app = App {
         hwnd,
@@ -449,6 +517,8 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
         target: None,
         brush: None,
         logo_bitmap: None,
+        video_bitmap: None,
+        video_frame_key: 0,
         painter: GlobePainter::new()?,
         fonts: Rc::new(Fonts::new()?),
         globe,
@@ -466,6 +536,9 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
         recorded: String::new(),
         clicked: String::new(),
         player_error: String::new(),
+        err_expanded: false,
+        ui_mode: UiMode::from_u8(ui_mode_idx),
+        logo_rows: layout::logo_rows(UiMode::from_u8(ui_mode_idx).word()),
         volume,
         volume_pending: false,
         outputs: Vec::new(),
@@ -878,12 +951,12 @@ impl App {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        let tabs: Vec<f32> = ["Mundo", "Top", "Gêneros", "Idiomas", "Músicas", "Favoritos", "Recentes"]
-            .iter()
-            .map(|t| self.fonts.measure(t, &self.fonts.caption))
-            .collect();
+        let tabs: Vec<f32> =
+            self.tab_defs().iter().map(|(label, _)| self.fonts.measure(label, &self.fonts.caption)).collect();
+        let modes: Vec<f32> = MODE_LABELS.iter().map(|t| self.fonts.measure(t, &self.fonts.caption_bold)).collect();
+        let title_w = self.logo_rows.first().map_or(0.0, |r| r.len() as f32 * layout::LOGO_PIXEL);
         let count = self.fonts.measure(&self.signal_text(), &self.fonts.caption);
-        self.layout = Layout::new(w, h, &tabs, count, self.track_visible());
+        self.layout = Layout::new(w, h, &tabs, count, self.track_visible(), &modes, title_w);
         let g = self.layout.globe;
         self.globe.set_size(g.w as f64, g.h as f64);
         self.scroll = self.scroll.clamp(0.0, self.layout.max_scroll(self.atlas.display().len()));
@@ -974,14 +1047,30 @@ impl App {
                         });
                         continue;
                     }
-                    if let Request::TrackSearch(_) = &request {
+                    if matches!(
+                        &request,
+                        Request::TrackSearch(_) | Request::TrackContinue(_) | Request::PodcastShows(_)
+                    ) {
                         let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
+                        let filter = if self.atlas.mode() == Mode::VideoSearch {
+                            taskbar_radio_atlas_bsk::yt::FILTER_VIDEOS
+                        } else {
+                            taskbar_radio_atlas_bsk::yt::FILTER_SONGS
+                        };
                         std::thread::spawn(move || {
-                            let result = match &request {
-                                Request::TrackSearch(text) => yt_client().search(text),
+                            let done = match &request {
+                                Request::TrackSearch(text) => {
+                                    Done::TrackSearch(request.clone(), yt_client().search_page(text, Some(filter)))
+                                }
+                                Request::TrackContinue(token) => {
+                                    Done::TrackSearch(request.clone(), yt_client().search_continuation(token))
+                                }
+                                Request::PodcastShows(text) => {
+                                    Done::PodcastShows(yt_client().search_podcast_shows(text))
+                                }
                                 _ => unreachable!(),
                             };
-                            let _ = tx.send(Done::TrackSearch(request, result));
+                            let _ = tx.send(done);
                             unsafe {
                                 let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
                             }
@@ -1007,7 +1096,9 @@ impl App {
                             Request::ByTag(tag) => client.by_tag(tag),
                             Request::ByLanguage(language) => client.by_language(language),
                             // Intercepted before this spawn; kept for exhaustiveness.
-                            Request::TrackSearch(_) => Ok(Vec::new()),
+                            Request::TrackSearch(_) | Request::TrackContinue(_) | Request::PodcastShows(_) => {
+                                Ok(Vec::new())
+                            }
                             Request::SubsonicSearch(_) => Ok(Vec::new()),
                         };
                         let _ = tx.send(Done::Fetch(request, result));
@@ -1018,6 +1109,7 @@ impl App {
                 }
                 Effect::Play(stations, index) => {
                     self.player_error.clear();
+                    self.err_expanded = false;
                     if let Some(station) = stations.get(index) {
                         self.focus_station(station);
                         if let Some(key) = progress_key(&station.url) {
@@ -1032,10 +1124,13 @@ impl App {
                             self.player.set_resume_hint(hint);
                         }
                     }
+                    self.player.set_prefer_video(self.ui_mode == UiMode::Video);
                     self.player.play(stations, index);
                 }
                 Effect::PlayTracks(tracks, index) => {
                     self.player_error.clear();
+                    self.err_expanded = false;
+                    self.player.set_prefer_video(self.ui_mode == UiMode::Video);
                     self.player.play_tracks(tracks, index);
                 }
                 Effect::FetchPodcast(url) => {
@@ -1048,8 +1143,19 @@ impl App {
                         }
                     });
                 }
+                Effect::FetchPodcastShow(browse_id) => {
+                    let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
+                    std::thread::spawn(move || {
+                        let result = yt_client().podcast_show_episodes(&browse_id);
+                        let _ = tx.send(Done::PodcastShow(result));
+                        unsafe {
+                            let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
+                        }
+                    });
+                }
                 Effect::PlaySubsonic(songs, index) => {
                     self.player_error.clear();
+                    self.err_expanded = false;
                     if let Some(song) = songs.get(index) {
                         let hint = self
                             .store
@@ -1061,10 +1167,12 @@ impl App {
                             .unwrap_or(0);
                         self.player.set_resume_hint(hint);
                     }
+                    self.player.set_prefer_video(false);
                     self.player.play_subsonic(songs, index);
                 }
                 Effect::PlayPodcasts(episodes, index) => {
                     self.player_error.clear();
+                    self.err_expanded = false;
                     if let Some(episode) = episodes.get(index) {
                         let hint = self
                             .store
@@ -1076,6 +1184,7 @@ impl App {
                             .unwrap_or(0);
                         self.player.set_resume_hint(hint);
                     }
+                    self.player.set_prefer_video(false);
                     self.player.play_podcasts(episodes, index);
                 }
                 Effect::SearchText(text) => self.deferred.push(Deferred::EditText(text)),
@@ -1207,6 +1316,19 @@ impl App {
                     }
                     let effects = self.atlas.apply_track_search(request, result);
                     self.run_effects(effects);
+                }
+                Done::PodcastShows(result) => {
+                    if let Err(e) = &result {
+                        crate::diag::event("catalog", e);
+                    }
+                    let effects = self.atlas.apply_podcast_shows(result);
+                    self.run_effects(effects);
+                }
+                Done::PodcastShow(result) => {
+                    if let Err(e) = &result {
+                        crate::diag::event("catalog", e);
+                    }
+                    self.atlas.apply_podcast_show_episodes(result);
                 }
                 // A page that lands after close is dropped, like the original's closed check.
                 Done::Expand(_) if !self.opened => self.expanding = false,
@@ -1503,7 +1625,16 @@ impl App {
         }
         self.atlas.fetch_error.clear();
         if self.atlas.world.is_empty() {
-            let effects = self.atlas.show_world(true);
+            // Restore the remembered UI mode's surface, not always the radio catalog (F13 fix).
+            let effects = match self.ui_mode {
+                UiMode::Radio => self.atlas.show_world(true),
+                UiMode::Music => self.atlas.show_track_search(),
+                UiMode::Video => self.atlas.show_video_search(),
+                UiMode::Podcast => {
+                    let subs = self.podcast_subs();
+                    self.atlas.show_podcasts(subs)
+                }
+            };
             self.scroll = 0.0;
             self.run_effects(effects);
         }
@@ -1554,6 +1685,7 @@ impl App {
             self.stop();
         } else if s.running {
             self.player_error.clear();
+            self.err_expanded = false;
             self.player.toggle();
         } else if !self.atlas.recent.is_empty() {
             // The original's "resume": the last station heard, with the history as the queue.
@@ -1614,6 +1746,7 @@ impl App {
     fn play_pause(&mut self) {
         if self.status.running {
             self.player_error.clear();
+            self.err_expanded = false;
             self.player.toggle();
         } else {
             self.play_selected();
@@ -1623,6 +1756,7 @@ impl App {
     fn stop(&mut self) {
         self.atlas.stop_requested();
         self.player_error.clear();
+        self.err_expanded = false;
         self.player.stop();
     }
 
@@ -1681,6 +1815,7 @@ impl App {
             Ok(()) => {
                 self.menu_open = false;
                 self.player_error.clear();
+                self.err_expanded = false;
                 if let Some(store) = &self.store {
                     let _ = store.set_output(&id);
                 }
@@ -1796,6 +1931,11 @@ impl App {
                 return hit;
             }
         }
+        for (i, rect) in l.modes.iter().enumerate() {
+            if rect.contains(x, y) {
+                return Hit::ModeSeg(i);
+            }
+        }
         if l.globe.contains(x, y) {
             return Hit::Globe;
         }
@@ -1812,7 +1952,8 @@ impl App {
             }
             if let Some(row) = l.row_at(y, self.scroll, self.atlas.display().len()) {
                 let star = Rect::new(l.list.right() - layout::EDGE - layout::CONTROL, 0.0, layout::CONTROL, f32::MAX);
-                return if x >= star.x { Hit::RowFavorite(row) } else { Hit::Row(row) };
+                let star_ok = self.atlas.mode() != Mode::Lyrics && x >= star.x;
+                return if star_ok { Hit::RowFavorite(row) } else { Hit::Row(row) };
             }
             return Hit::None;
         }
@@ -1824,6 +1965,11 @@ impl App {
         let playing_uuid = self.status.station.as_ref().map_or("", |s| s.uuid.as_str());
         for (rect, hit, enabled) in [
             (Rect { x: text_x, w: track_w, ..l.track }, Hit::Track, self.track_visible()),
+            (
+                Rect { x: text_x, w: l.status.right() - text_x, ..l.status },
+                Hit::Track,
+                !self.player_error.is_empty() || !self.status.error.is_empty(),
+            ),
             (l.playing_favorite, Hit::PlayingFavorite, self.status.running && !playing_uuid.is_empty()),
             (l.previous, Hit::Previous, true),
             (l.play, Hit::PlayPause, true),
@@ -1878,6 +2024,95 @@ impl App {
 
     // ---- actions ----
 
+    fn tab_defs(&self) -> Vec<(&'static str, TabAct)> {
+        match self.ui_mode {
+            UiMode::Radio => vec![
+                ("Mundo", TabAct::World),
+                ("Top", TabAct::Trending),
+                ("Gêneros", TabAct::Tags),
+                ("Idiomas", TabAct::Languages),
+                ("Favoritos", TabAct::Favorites),
+                ("Recentes", TabAct::Recent),
+            ],
+            UiMode::Music => vec![
+                ("Músicas", TabAct::TrackSearch),
+                ("Letra", TabAct::Lyrics),
+                ("Favoritos", TabAct::TrackFavorites),
+                ("Recentes", TabAct::TrackRecent),
+            ],
+            UiMode::Video => vec![
+                ("Vídeos", TabAct::VideoSearch),
+                ("Letra", TabAct::Lyrics),
+                ("Favoritos", TabAct::VideoFavorites),
+                ("Recentes", TabAct::VideoRecent),
+            ],
+            UiMode::Podcast => vec![
+                ("Assinaturas", TabAct::Podcasts),
+                ("Episódios", TabAct::Episodes),
+                ("Buscar", TabAct::PodcastSearch),
+                ("Recentes", TabAct::PodRecent),
+            ],
+        }
+    }
+
+    fn active_tab(&self) -> usize {
+        match self.ui_mode {
+            UiMode::Radio => match self.atlas.mode() {
+                Mode::Trending => 1,
+                Mode::Tags => 2,
+                Mode::Languages => 3,
+                Mode::RadioFavorites | Mode::Favorites => 4,
+                Mode::RadioRecent | Mode::Recent => 5,
+                _ => 0,
+            },
+            UiMode::Music => match self.atlas.mode() {
+                Mode::Lyrics => 1,
+                Mode::TrackFavorites => 2,
+                Mode::TrackRecent => 3,
+                _ => 0,
+            },
+            UiMode::Video => match self.atlas.mode() {
+                Mode::Lyrics => 1,
+                Mode::VideoFavorites => 2,
+                Mode::VideoRecent => 3,
+                _ => 0,
+            },
+            UiMode::Podcast => match self.atlas.mode() {
+                Mode::PodcastEpisodes => 1,
+                Mode::PodcastSearch => 2,
+                Mode::PodRecent => 3,
+                _ => 0,
+            },
+        }
+    }
+
+    fn podcast_subs(&self) -> Vec<crate::podcasts::FeedSub> {
+        self.store.as_ref().and_then(|s| s.load().ok()).map(|st| st.podcasts).unwrap_or_default()
+    }
+
+    fn set_ui_mode(&mut self, mode: UiMode) {
+        if mode == self.ui_mode {
+            return;
+        }
+        self.ui_mode = mode;
+        self.logo_rows = layout::logo_rows(mode.word());
+        if let Some(store) = &self.store {
+            let _ = store.set_ui_mode(mode as u8);
+        }
+        self.scroll = 0.0;
+        let effects = match mode {
+            UiMode::Radio => self.atlas.show_world(true),
+            UiMode::Music => self.atlas.show_track_search(),
+            UiMode::Video => self.atlas.show_video_search(),
+            UiMode::Podcast => {
+                let subs = self.podcast_subs();
+                self.atlas.show_podcasts(subs)
+            }
+        };
+        self.relayout();
+        self.run_effects(effects);
+    }
+
     fn activate(&mut self, hit: Hit) {
         match hit {
             Hit::Search => self.focus_search(),
@@ -1885,18 +2120,31 @@ impl App {
                 let effects = self.atlas.tune_random();
                 self.run_effects(effects);
             }
+            Hit::ModeSeg(i) => self.set_ui_mode(UiMode::from_index(i)),
             Hit::Tab(i) => {
-                let effects = match i {
-                    0 => {
-                        self.scroll = 0.0;
-                        self.atlas.show_world(true)
+                let act = self.tab_defs().get(i).map(|d| d.1);
+                let effects = match act {
+                    Some(TabAct::World) => self.atlas.show_world(true),
+                    Some(TabAct::Trending) => self.atlas.show_trending(),
+                    Some(TabAct::Tags) => self.atlas.show_tags(),
+                    Some(TabAct::Languages) => self.atlas.show_languages(),
+                    Some(TabAct::Favorites) => self.atlas.show_saved_kind(Mode::RadioFavorites, model::KIND_RADIO),
+                    Some(TabAct::Recent) => self.atlas.show_saved_kind(Mode::RadioRecent, model::KIND_RADIO),
+                    Some(TabAct::TrackSearch) => self.atlas.show_track_search(),
+                    Some(TabAct::VideoSearch) => self.atlas.show_video_search(),
+                    Some(TabAct::Lyrics) => self.atlas.show_lyrics(),
+                    Some(TabAct::TrackFavorites) => self.atlas.show_saved_kind(Mode::TrackFavorites, model::KIND_TRACK),
+                    Some(TabAct::TrackRecent) => self.atlas.show_saved_kind(Mode::TrackRecent, model::KIND_TRACK),
+                    Some(TabAct::VideoFavorites) => self.atlas.show_saved_kind(Mode::VideoFavorites, model::KIND_VIDEO),
+                    Some(TabAct::VideoRecent) => self.atlas.show_saved_kind(Mode::VideoRecent, model::KIND_VIDEO),
+                    Some(TabAct::Podcasts) => {
+                        let subs = self.podcast_subs();
+                        self.atlas.show_podcasts(subs)
                     }
-                    1 => self.atlas.show_trending(),
-                    2 => self.atlas.show_tags(),
-                    3 => self.atlas.show_languages(),
-                    4 => self.atlas.show_track_search(),
-                    5 => self.atlas.show_saved(Mode::Favorites),
-                    _ => self.atlas.show_saved(Mode::Recent),
+                    Some(TabAct::Episodes) => self.atlas.show_episodes(),
+                    Some(TabAct::PodcastSearch) => self.atlas.show_podcast_search(),
+                    Some(TabAct::PodRecent) => self.atlas.show_saved_kind(Mode::PodRecent, model::KIND_PODCAST),
+                    None => Vec::new(),
                 };
                 self.scroll = 0.0;
                 self.run_effects(effects);
@@ -1912,7 +2160,13 @@ impl App {
                     self.toggle_favorite(station);
                 }
             }
-            Hit::Track => self.copy_track(),
+            Hit::Track => {
+                if !self.player_error.is_empty() || !self.status.error.is_empty() {
+                    self.err_expanded = !self.err_expanded;
+                } else {
+                    self.copy_track();
+                }
+            }
             Hit::PlayingFavorite => {
                 if let Some(station) = self.status.station.clone() {
                     self.toggle_favorite(station);
@@ -1920,11 +2174,13 @@ impl App {
             }
             Hit::Previous => {
                 self.player_error.clear();
+                self.err_expanded = false;
                 self.player.previous();
             }
             Hit::PlayPause => self.play_pause(),
             Hit::Next => {
                 self.player_error.clear();
+                self.err_expanded = false;
                 self.player.next();
             }
             Hit::Stop => self.stop(),
@@ -2176,7 +2432,9 @@ impl App {
             return;
         }
         let text = self.edit_text();
-        if matches!(self.atlas.mode(), Mode::TrackSearch | Mode::SubsonicSearch) {
+        if matches!(self.ui_mode, UiMode::Music | UiMode::Video | UiMode::Podcast)
+            || matches!(self.atlas.mode(), Mode::TrackSearch | Mode::VideoSearch | Mode::SubsonicSearch)
+        {
             // No local preview for remote searches: debounced remote fetch only.
             unsafe {
                 if text.trim().is_empty() {
@@ -2462,24 +2720,42 @@ impl App {
 
     fn paint_header(&self, c: &Canvas) {
         let (l, t) = (&self.layout, &self.theme);
-        // Equalizer mark (the widget's own icon) in the accent, then the lettering with the
-        // theme's diagonal gradient.
+        // Equalizer mark (the widget's own icon) in the theme's base accent, then the lettering
+        // with the theme's diagonal gradient. The brand mark keeps its original colour: the
+        // dynamic cover-art tint (`theme.accent`) applies to player/selection only.
+        let brand = theme::Theme::new(t.light).accent;
         let m = l.mark;
         let bar_w = m.w / 7.0;
         for (i, level) in [0.55f32, 1.0, 0.7, 0.4].iter().enumerate() {
             let h = m.h * level;
-            c.round(Rect::new(m.x + bar_w * i as f32 * 2.0, m.bottom() - h, bar_w, h), 1.0, t.accent, 1.0);
+            c.round(Rect::new(m.x + bar_w * i as f32 * 2.0, m.bottom() - h, bar_w, h), 1.0, brand, 1.0);
         }
-        let (cols, rows) = (layout::LOGO_ROWS[0].len(), layout::LOGO_ROWS.len());
-        for (row, line) in layout::LOGO_ROWS.iter().enumerate() {
-            for (col, cell) in line.bytes().enumerate() {
-                if cell == b'X' {
-                    let shade = (col as f64 / (cols - 1) as f64 + row as f64 / (rows - 1) as f64) / 2.0;
-                    let px = layout::LOGO_PIXEL;
-                    let r = Rect::new(l.title.x + col as f32 * px, l.title.y + row as f32 * px, px, px);
-                    c.fill(r, theme::gradient(t.logo, shade), 1.0);
+        let rows = self.logo_rows.len().max(1);
+        let cols = self.logo_rows.first().map_or(1, |r| r.len()).max(1);
+        let px = if l.title.w > 0.0 { l.title.w / cols as f32 } else { 0.0 };
+        if px > 0.0 {
+            for (row, line) in self.logo_rows.iter().enumerate() {
+                for (col, cell) in line.bytes().enumerate() {
+                    if cell == b'X' {
+                        let shade = (col as f64 / (cols - 1) as f64 + row as f64 / (rows - 1) as f64) / 2.0;
+                        let r = Rect::new(l.title.x + col as f32 * px, l.title.y + row as f32 * px, px, px);
+                        c.fill(r, theme::gradient(t.logo, shade), 1.0);
+                    }
                 }
             }
+        }
+        for (i, label) in MODE_LABELS.iter().enumerate() {
+            let Some(seg) = l.modes.get(i) else { continue };
+            let active = i as u8 == self.ui_mode as u8;
+            if active {
+                c.round(*seg, 10.0, t.accent, 1.0);
+            } else if self.hot(Hit::ModeSeg(i)) {
+                c.round(*seg, 10.0, t.hover_fill(), 1.0);
+            } else {
+                c.outline(*seg, 10.0, t.foreground, 0.15, 1.0);
+            }
+            let (rgb, alpha) = if active { (t.background, 1.0) } else { (t.foreground, 0.72) };
+            c.text(*seg, label, &c.fonts.caption_bold, rgb, alpha, Align::Centre);
         }
         let focused = self.focus == Some(Hit::Search);
         c.round(l.search, 4.0, t.control_fill(), 1.0);
@@ -2499,6 +2775,28 @@ impl App {
         let t = self.theme;
         let l = self.layout.clone();
         if l.map.h <= 0.0 {
+            return Ok(());
+        }
+        if self.ui_mode != UiMode::Radio {
+            // Stage per mode: live video frames / album cover / podcast image.
+            c.fill(l.map, t.map_background(), 1.0);
+            if self.ui_mode == UiMode::Video {
+                let frame = self.status.video_frame.clone();
+                if let Some(frame) = &frame {
+                    self.paint_video_frame(target, l.globe, frame)?;
+                } else if self.logo_shown() {
+                    self.paint_logo(target, l.globe)?;
+                } else {
+                    c.round(l.globe, 8.0, t.control_fill(), 1.0);
+                    c.text(l.globe, "Nada tocando", &c.fonts.body, t.foreground, 0.56, Align::Centre);
+                }
+            } else if self.logo_shown() {
+                self.paint_logo(target, l.globe)?;
+            } else {
+                c.round(l.globe, 8.0, t.control_fill(), 1.0);
+                c.text(l.globe, "Nada tocando", &c.fonts.body, t.foreground, 0.56, Align::Centre);
+            }
+            c.fill(Rect::new(0.0, l.map.bottom() - 1.0, l.width, 1.0), t.foreground, 0.12);
             return Ok(());
         }
         c.fill(l.map, t.map_background(), 1.0);
@@ -2531,18 +2829,10 @@ impl App {
         let t = self.theme;
         let l = self.layout.clone();
         // Tabs with the 2 px marker under the active one (World also covers country/search/random).
-        let active = match self.atlas.mode() {
-            Mode::Trending => 1,
-            Mode::Tags => 2,
-            Mode::Languages => 3,
-            Mode::TrackSearch => 4,
-            Mode::Favorites => 5,
-            Mode::Recent => 6,
-            _ => 0,
-        };
-        for (i, label) in ["Mundo", "Top", "Gêneros", "Idiomas", "Músicas", "Favoritos", "Recentes"].iter().enumerate()
-        {
-            let r = l.tabs[i];
+        let defs = self.tab_defs();
+        let active = self.active_tab().min(defs.len().saturating_sub(1));
+        for (i, (label, _)) in defs.iter().enumerate() {
+            let Some(r) = l.tabs.get(i).copied() else { continue };
             if self.hot(Hit::Tab(i)) {
                 c.round(r.inset(2.0, layout::EDGE), 4.0, t.hover_fill(), 1.0);
             }
@@ -2559,6 +2849,15 @@ impl App {
         let marker = l.tabs[active];
         c.fill(Rect::new(marker.x, l.tabs_bar.bottom() - 2.0, marker.w, 2.0), t.accent, 1.0);
         c.fill(Rect::new(0.0, l.tabs_bar.bottom() - 1.0, l.width, 1.0), t.foreground, 0.12);
+
+        // Filtered searches paginate: near the end of the list, fetch the next page (F13).
+        if matches!(self.atlas.mode(), Mode::TrackSearch | Mode::VideoSearch) && self.atlas.has_more() {
+            let total_h = self.atlas.display().len() as f32 * layout::ROW;
+            if self.scroll + l.list.h >= total_h - layout::ROW * 2.0 {
+                let effects = self.atlas.load_more();
+                self.run_effects(effects);
+            }
+        }
 
         // Station list, only the visible rows.
         let rows = self.atlas.display();
@@ -2579,13 +2878,16 @@ impl App {
             let r = Rect::new(l.list.x, l.list.y + i as f32 * layout::ROW - self.scroll, l.list.w, layout::ROW);
             let is_playing = !playing.is_empty() && station.uuid == playing;
             let keyboard = self.atlas.selected() == Some(i) && self.atlas.keyboard_selection;
+            // The sounding lyric line (selection follows playback in Lyrics mode) is highlighted
+            // like the playing station: fill + accent bar + bold (F13 S2).
+            let lyric_active = self.atlas.mode() == Mode::Lyrics && self.atlas.selected() == Some(i);
             let hovered = matches!(self.hover, Hit::Row(h) | Hit::RowFavorite(h) if h == i);
-            if is_playing {
+            if is_playing || lyric_active {
                 c.fill(r, t.selected_fill(), 1.0);
             } else if hovered {
                 c.fill(r, t.hover_fill(), 1.0);
             }
-            if is_playing || keyboard {
+            if is_playing || keyboard || lyric_active {
                 c.fill(Rect::new(r.x, r.y, 2.0, r.h), t.accent, 1.0);
             }
             if keyboard && !is_playing && !hovered {
@@ -2598,8 +2900,13 @@ impl App {
                 layout::CONTROL,
                 layout::CONTROL,
             );
-            let text_w = star.x - layout::XS - (r.x + layout::EDGE);
-            let name_format = if is_playing { &c.fonts.body_bold } else { &c.fonts.body };
+            let lyrics_mode = self.atlas.mode() == Mode::Lyrics;
+            let text_w = if lyrics_mode {
+                r.right() - layout::EDGE - (r.x + layout::EDGE)
+            } else {
+                star.x - layout::XS - (r.x + layout::EDGE)
+            };
+            let name_format = if is_playing || lyric_active { &c.fonts.body_bold } else { &c.fonts.body };
             c.text(
                 Rect::new(r.x + layout::EDGE, r.y + 10.0, text_w, 18.0),
                 &station.name,
@@ -2617,13 +2924,15 @@ impl App {
                 0.56,
                 Align::Left,
             );
-            let favorite = self.atlas.is_favorite(&station.uuid);
-            if self.hot(Hit::RowFavorite(i)) {
-                c.round(star, 4.0, t.hover_fill(), 1.0);
+            if !lyrics_mode {
+                let favorite = self.atlas.is_favorite(&station.uuid);
+                if self.hot(Hit::RowFavorite(i)) {
+                    c.round(star, 4.0, t.hover_fill(), 1.0);
+                }
+                let (glyph, rgb, alpha) =
+                    if favorite { (glyph::STAR_FILLED, t.favorite, 1.0) } else { (glyph::STAR, t.foreground, 0.72) };
+                c.icon(star, glyph, &c.fonts.icon_small, rgb, alpha);
             }
-            let (glyph, rgb, alpha) =
-                if favorite { (glyph::STAR_FILLED, t.favorite, 1.0) } else { (glyph::STAR, t.foreground, 0.72) };
-            c.icon(star, glyph, &c.fonts.icon_small, rgb, alpha);
         }
         if let Some((_, thumb)) = self.scrollbar() {
             let hot = self.hover == Hit::Scrollbar || matches!(self.drag, Drag::Scroll { .. });
@@ -2691,7 +3000,11 @@ impl App {
         };
         let status_rect = Rect { x: name_x, w: l.status.right() - name_x, ..l.status };
         let (rgb, alpha) = if urgent { (t.urgent, 1.0) } else { (t.foreground, 0.56) };
+        let status = if urgent && !self.err_expanded { format!("{status} (toque p/ detalhe)") } else { status };
         c.text(status_rect, &status, &c.fonts.caption, rgb, alpha, Align::Left);
+        if urgent && self.err_expanded {
+            self.paint_error_detail(c, &l);
+        }
         if let Some(station) = station.filter(|s| !s.uuid.is_empty()) {
             let favorite = self.atlas.is_favorite(&station.uuid);
             let (glyph, rgb) = if favorite { (glyph::STAR_FILLED, t.favorite) } else { (glyph::STAR, t.foreground) };
@@ -2729,6 +3042,91 @@ impl App {
                 Rect::new(r.x, r.y, r.w * (s.position_secs as f32 / dur as f32).clamp(0.0, 1.0), r.h),
                 t.accent,
                 1.0,
+            );
+        }
+        Ok(())
+    }
+
+    /// Expanded error overlay above the player: full message + technical detail, wrapped.
+    fn paint_error_detail(&self, c: &Canvas, l: &Layout) {
+        let t = &self.theme;
+        let title = if !self.player_error.is_empty() { self.player_error.clone() } else { self.status.error.clone() };
+        let width = l.player.w - 2.0 * layout::MD - 16.0;
+        let mut lines = self.wrap_lines(&title, width);
+        if !self.status.error_detail.is_empty() {
+            lines.extend(self.wrap_lines(&self.status.error_detail, width));
+        }
+        lines.push("Diagnóstico completo no menu da bandeja: Copiar diagnóstico".into());
+        let line_h = 15.0;
+        let h = lines.len() as f32 * line_h + 14.0;
+        let r = Rect::new(l.player.x + layout::MD, (l.player.y - h - 6.0).max(4.0), l.player.w - 2.0 * layout::MD, h);
+        c.round(r, 6.0, mix(t.background, t.foreground, 0.12), 1.0);
+        c.outline(r, 6.0, t.urgent, 0.6, 1.0);
+        for (i, line) in lines.iter().enumerate() {
+            let lr = Rect::new(r.x + 8.0, r.y + 7.0 + i as f32 * line_h, r.w - 16.0, line_h);
+            let (rgb, a) = if i == 0 { (t.urgent, 1.0) } else { (t.foreground, 0.9) };
+            c.text(lr, line, &c.fonts.caption, rgb, a, Align::Left);
+        }
+    }
+
+    fn wrap_lines(&self, text: &str, width: f32) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut cur = String::new();
+        for word in text.split_whitespace() {
+            let trial = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+            if self.fonts.measure(&trial, &self.fonts.caption) > width && !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+                cur = word.to_string();
+            } else {
+                cur = trial;
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines
+    }
+
+    /// Video stage (F13): latest decoded frame as a bitmap, aspect-fill cropped into the stage.
+    fn paint_video_frame(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        dest: Rect,
+        frame: &std::sync::Arc<taskbar_radio_atlas_bsk::player::VideoFrame>,
+    ) -> Result<()> {
+        let key = std::sync::Arc::as_ptr(frame) as usize;
+        if self.video_frame_key != key || self.video_bitmap.is_none() {
+            self.video_bitmap = Some(unsafe {
+                target.CreateBitmap(
+                    D2D_SIZE_U { width: frame.width, height: frame.height },
+                    Some(frame.bgra.as_ptr().cast()),
+                    frame.width * 4,
+                    &D2D1_BITMAP_PROPERTIES {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                    },
+                )
+            }?);
+            self.video_frame_key = key;
+        }
+        let (fw, fh) = (frame.width as f32, frame.height as f32);
+        let scale = (dest.w / fw).max(dest.h / fh);
+        let (sw, sh) = (dest.w / scale, dest.h / scale);
+        let src = Rect::new((fw - sw) / 2.0, (fh - sh) / 2.0, sw, sh);
+        unsafe {
+            target.DrawBitmap(
+                self.video_bitmap.as_ref().expect("created above"),
+                Some(&d2d(dest)),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                Some(&d2d(src)),
             );
         }
         Ok(())
@@ -2810,7 +3208,8 @@ impl App {
         let l = &self.layout;
         Some(match hit {
             Hit::Random => l.random,
-            Hit::Tab(i) => l.tabs[i].inset(2.0, layout::EDGE),
+            Hit::Tab(i) => l.tabs.get(i).copied().map(|r| r.inset(2.0, layout::EDGE))?,
+            Hit::ModeSeg(i) => l.modes.get(i).copied().map(|r| r.inset(2.0, 2.0))?,
             Hit::PlayingFavorite => l.playing_favorite,
             Hit::Previous => l.previous,
             Hit::PlayPause => l.play,

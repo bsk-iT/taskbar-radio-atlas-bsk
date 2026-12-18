@@ -30,14 +30,21 @@ pub struct Track {
     pub artist: String,
     pub duration_secs: Option<u64>,
     pub thumb: String,
+    /// Slot kind for favorites/history identity (`model::KIND_*`); playback always uses `url`.
+    pub kind: u8,
 }
 
 impl Track {
-    /// Queue slot in the radio player's station shape: `uuid`/`url` carry the video id, which
-    /// the player recognises as a VOD slot (see `is_video_id` there).
+    /// Queue slot in the radio player's station shape: `uuid` carries the kind prefix
+    /// (`vid:`/`pod:`/plain) so saved lists stay per-mode, while `url` keeps the bare
+    /// video id the player recognises as a VOD slot (see `is_video_id` there).
     pub fn to_station(&self) -> Station {
         Station {
-            uuid: self.video_id.clone(),
+            uuid: match self.kind {
+                crate::model::KIND_VIDEO => format!("vid:{}", self.video_id),
+                crate::model::KIND_PODCAST => format!("pod:{}", self.video_id),
+                _ => self.video_id.clone(),
+            },
             name: self.title.clone(),
             url: self.video_id.clone(),
             homepage: format!("https://music.youtube.com/watch?v={}", self.video_id),
@@ -216,6 +223,10 @@ impl Client {
     }
 
     fn post_music(&self, endpoint: &str, extra: Value) -> Result<Value, String> {
+        self.post_music_q(endpoint, extra, "")
+    }
+
+    fn post_music_q(&self, endpoint: &str, extra: Value, query: &str) -> Result<Value, String> {
         let visitor = self.visitor_data();
         let mut headers = vec![
             ("User-Agent".to_owned(), WEB_USER_AGENT.to_owned()),
@@ -248,7 +259,7 @@ impl Client {
         if let Value::Object(extra) = extra {
             body.as_object_mut().expect("object").extend(extra);
         }
-        let url = format!("{MUSIC_BASE}/{endpoint}?prettyPrint=false&hl={HL}");
+        let url = format!("{MUSIC_BASE}/{endpoint}?prettyPrint=false&hl={HL}{query}");
         let response = net::post(&url, &options(headers), &serde_json::to_vec(&body).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
         if response.status != 200 {
@@ -267,6 +278,36 @@ impl Client {
     /// Search YouTube Music and parse the song rows.
     pub fn search(&self, query: &str) -> Result<Vec<Track>, String> {
         Ok(parse_search_tracks(&self.search_response(query)?))
+    }
+
+    /// One filtered search page (F13): `params` is the type filter (songs/videos/podcasts).
+    pub fn search_page(&self, query: &str, params: Option<&str>) -> Result<SearchPage, String> {
+        let mut extra = json!({ "query": query });
+        if let Some(p) = params {
+            extra["params"] = json!(p);
+        }
+        let response = self.post_music("search", extra)?;
+        Ok(SearchPage { tracks: parse_search_tracks(&response), continuation: continuation_token(&response) })
+    }
+
+    /// Next page of a filtered search via its continuation token (F13).
+    pub fn search_continuation(&self, token: &str) -> Result<SearchPage, String> {
+        let enc = url_encode(token);
+        let suffix = format!("&ctoken={enc}&continuation={enc}&type=next");
+        let response = self.post_music_q("search", json!({ "continuation": token }), &suffix)?;
+        Ok(SearchPage { tracks: parse_search_tracks(&response), continuation: continuation_token(&response) })
+    }
+
+    /// Podcast shows matching `query` (F13 discovery; NepTune SEARCH_SHOWS params).
+    pub fn search_podcast_shows(&self, query: &str) -> Result<Vec<PodcastShowRef>, String> {
+        let response = self.post_music("search", json!({ "query": query, "params": FILTER_PODCAST_SHOWS }))?;
+        Ok(parse_shows(&response))
+    }
+
+    /// Episodes of one podcast show browse page, as playable tracks (F13).
+    pub fn podcast_show_episodes(&self, browse_id: &str) -> Result<Vec<Track>, String> {
+        let response = self.browse(browse_id, None)?;
+        Ok(parse_show_episodes(&response))
     }
 
     /// Raw browse response (page shapes are parsed by consumers later; F9 keeps the value).
@@ -314,6 +355,23 @@ impl Client {
     /// Resolve with one specific client identity.
     pub fn resolve_stream_with(&self, video_id: &str, client: &PlayerClient) -> Result<StreamChoice, String> {
         self.post_player(client, video_id).and_then(|r| parse_direct_audio(&r, client))
+    }
+
+    /// Resolve a muxed (audio+video) MP4 with one specific client identity (F13 video stage).
+    pub fn resolve_video_with(&self, video_id: &str, client: &PlayerClient) -> Result<VideoChoice, String> {
+        self.post_player(client, video_id).and_then(|r| parse_direct_video(&r, client))
+    }
+
+    /// Walk the direct-URL clients until one answers with a playable muxed video format.
+    pub fn resolve_video(&self, video_id: &str) -> Result<VideoChoice, String> {
+        let mut errors = Vec::new();
+        for client in &PLAYER_CLIENTS {
+            match self.resolve_video_with(video_id, client) {
+                Ok(choice) => return Ok(choice),
+                Err(e) => errors.push(format!("{}: {e}", client.name)),
+            }
+        }
+        Err(errors.join(" · "))
     }
 
     /// Walk the direct-URL clients until one answers with a playable direct audio format.
@@ -423,6 +481,202 @@ fn thumb_url(item: &Value) -> String {
     find_thumbs(item).unwrap_or_default()
 }
 
+/// Search type filters (WEB_REMIX `params`): songs / videos only, never the mixed page (F13).
+pub const FILTER_SONGS: &str = "EgWKAQIIAWoKEAkQChAFEAMQBA==";
+pub const FILTER_VIDEOS: &str = "EgWKAQIQAWoKEAkQChAFEAMQBA==";
+pub const FILTER_PODCAST_SHOWS: &str = "EgWKAQJQAWoKEAkQChAFEAMQBA==";
+
+/// One search page plus the token for the next (F13 pagination).
+#[derive(Clone, Debug)]
+pub struct SearchPage {
+    pub tracks: Vec<Track>,
+    pub continuation: Option<String>,
+}
+
+/// A podcast show search hit (F13): opens by `browse_id`.
+#[derive(Clone, Debug)]
+pub struct PodcastShowRef {
+    pub browse_id: String,
+    pub title: String,
+    pub author: String,
+    pub thumb: String,
+}
+
+fn url_encode(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    for b in token.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Next-page token anywhere in a search/browse envelope: `nextContinuationData.continuation`
+/// (later pages) or a `continuationCommand.token` (first page tail item).
+pub fn continuation_token(response: &Value) -> Option<String> {
+    fn walk(value: &Value) -> Option<String> {
+        match value {
+            Value::Object(map) => {
+                if let Some(t) =
+                    map.get("nextContinuationData").and_then(|v| v.get("continuation")).and_then(Value::as_str)
+                {
+                    return Some(t.to_owned());
+                }
+                if let Some(t) = map.get("continuationCommand").and_then(|v| v.get("token")).and_then(Value::as_str) {
+                    return Some(t.to_owned());
+                }
+                for v in map.values() {
+                    if let Some(t) = walk(v) {
+                        return Some(t);
+                    }
+                }
+                None
+            }
+            Value::Array(items) => items.iter().find_map(walk),
+            _ => None,
+        }
+    }
+    walk(response)
+}
+
+/// Podcast shows from a shows-filtered search (rows whose browse id is an MPSP show).
+pub fn parse_shows(response: &Value) -> Vec<PodcastShowRef> {
+    fn walk(value: &Value, out: &mut Vec<PodcastShowRef>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                    let browse_id = item
+                        .get("navigationEndpoint")
+                        .and_then(|v| v.get("browseEndpoint"))
+                        .and_then(|v| v.get("browseId"))
+                        .and_then(Value::as_str)
+                        .filter(|id| id.starts_with("MPSP"));
+                    if let Some(browse_id) = browse_id {
+                        let flex = item.get("flexColumns").and_then(Value::as_array);
+                        let title = flex.and_then(|f| f.first()).map(runs_text).unwrap_or_default();
+                        if !title.trim().is_empty() {
+                            let author = flex.and_then(|f| f.get(1)).map(runs_text).unwrap_or_default();
+                            let show = PodcastShowRef {
+                                browse_id: browse_id.to_owned(),
+                                title: title.trim().to_owned(),
+                                author: author.trim().to_owned(),
+                                thumb: thumb_url(item),
+                            };
+                            if !out.iter().any(|s| s.browse_id == show.browse_id) {
+                                out.push(show);
+                            }
+                        }
+                    }
+                    return;
+                }
+                for v in map.values() {
+                    walk(v, out);
+                }
+            }
+            Value::Array(items) => {
+                for v in items {
+                    walk(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut shows = Vec::new();
+    walk(response, &mut shows);
+    shows
+}
+
+/// Show-page episodes (`musicMultiRowListItemRenderer`) as tracks.
+pub fn parse_show_episodes(response: &Value) -> Vec<Track> {
+    fn show_title(value: &Value) -> String {
+        match value {
+            Value::Object(map) => {
+                if let Some(header) = map.get("musicResponsiveHeaderRenderer") {
+                    let title = header.get("title").map(runs_text).unwrap_or_default();
+                    if !title.trim().is_empty() {
+                        return title;
+                    }
+                }
+                for v in map.values() {
+                    let t = show_title(v);
+                    if !t.is_empty() {
+                        return t;
+                    }
+                }
+                String::new()
+            }
+            Value::Array(items) => items.iter().map(show_title).find(|t| !t.is_empty()).unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+    fn episode_from(item: &Value, fallback_artist: &str) -> Option<Track> {
+        let watch = item.get("onTap").and_then(|v| v.get("watchEndpoint")).or_else(|| {
+            item.get("overlay")?
+                .get("musicItemThumbnailOverlayRenderer")?
+                .get("content")?
+                .get("musicPlayButtonRenderer")?
+                .get("playNavigationEndpoint")?
+                .get("watchEndpoint")
+        })?;
+        let video_id = watch.get("videoId")?.as_str()?.to_owned();
+        let title = item.get("title").map(runs_text).unwrap_or_default();
+        if title.trim().is_empty() {
+            return None;
+        }
+        let artist = item
+            .get("secondTitle")
+            .map(runs_text)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| fallback_artist.to_owned());
+        let duration = item
+            .get("playbackProgress")
+            .and_then(|v| v.get("musicPlaybackProgressRenderer"))
+            .and_then(|v| v.get("durationText"))
+            .map(runs_text)
+            .and_then(|s| parse_duration(s.trim()))
+            .or_else(|| {
+                item.get("subtitle").map(runs_text).and_then(|s| s.split('·').find_map(|p| parse_duration(p.trim())))
+            });
+        Some(Track {
+            video_id,
+            title: title.trim().to_owned(),
+            artist,
+            duration_secs: duration,
+            thumb: thumb_url(item),
+            kind: crate::model::KIND_PODCAST,
+        })
+    }
+    fn walk(value: &Value, fallback: &str, out: &mut Vec<Track>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(item) = map.get("musicMultiRowListItemRenderer") {
+                    if let Some(track) = episode_from(item, fallback) {
+                        if !out.iter().any(|t| t.video_id == track.video_id) {
+                            out.push(track);
+                        }
+                    }
+                    return;
+                }
+                for v in map.values() {
+                    walk(v, fallback, out);
+                }
+            }
+            Value::Array(items) => {
+                for v in items {
+                    walk(v, fallback, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let fallback = show_title(response);
+    let mut tracks = Vec::new();
+    walk(response, &fallback, &mut tracks);
+    tracks
+}
+
 /// Tracks from a WEB_REMIX search response (responsive list items wherever the shelves put them).
 pub fn parse_search_tracks(response: &Value) -> Vec<Track> {
     fn walk(value: &Value, out: &mut Vec<Track>) {
@@ -471,7 +725,14 @@ fn track_from_list_item(item: &Value) -> Option<Track> {
             _ => artist_parts.push(part),
         }
     }
-    Some(Track { video_id, title, artist: artist_parts.join(" · "), duration_secs: duration, thumb: thumb_url(item) })
+    Some(Track {
+        video_id,
+        title,
+        artist: artist_parts.join(" · "),
+        duration_secs: duration,
+        thumb: thumb_url(item),
+        kind: crate::model::KIND_TRACK,
+    })
 }
 
 /// Tracks from a watch-next response (playlist panel rows).
@@ -493,6 +754,7 @@ pub fn parse_next_tracks(response: &Value) -> Vec<Track> {
                             artist,
                             duration_secs: parse_duration(&length),
                             thumb: thumb_url(target),
+                            kind: crate::model::KIND_TRACK,
                         });
                     }
                     return;
@@ -559,6 +821,51 @@ pub fn parse_direct_audio(response: &Value, client: &PlayerClient) -> Result<Str
     best.map(|(_, choice)| choice).ok_or_else(|| "sem formato de áudio direto".to_owned())
 }
 
+/// A muxed MP4 stream choice for the video stage (F13): one file carries audio+video.
+#[derive(Clone, Debug)]
+pub struct VideoChoice {
+    pub url: String,
+    pub itag: u64,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub client_name: String,
+    pub media_headers: Vec<(String, String)>,
+}
+
+/// Smallest muxed MP4 at most 720p (itag18-class first): frames must decode in real time.
+pub fn parse_direct_video(response: &Value, client: &PlayerClient) -> Result<VideoChoice, String> {
+    let status = response["playabilityStatus"]["status"].as_str().unwrap_or("");
+    if status != "OK" {
+        let reason = response["playabilityStatus"]["reason"].as_str().unwrap_or(status);
+        return Err(reason.to_owned());
+    }
+    let formats = response["streamingData"]["formats"].as_array().cloned().unwrap_or_default();
+    let mut best: Option<(u32, VideoChoice)> = None;
+    for format in &formats {
+        let mime = format["mimeType"].as_str().unwrap_or("");
+        if !mime.starts_with("video/mp4") {
+            continue;
+        }
+        let Some(url) = format["url"].as_str().filter(|u| !u.is_empty()) else { continue };
+        let height = format["height"].as_u64().unwrap_or(0) as u32;
+        let score = if height > 0 && height <= 720 { height } else { u32::MAX };
+        let choice = VideoChoice {
+            url: url.to_owned(),
+            itag: format["itag"].as_u64().unwrap_or(0),
+            mime: mime.to_owned(),
+            width: format["width"].as_u64().unwrap_or(0) as u32,
+            height,
+            client_name: client.name.to_owned(),
+            media_headers: client.media_headers(),
+        };
+        if best.as_ref().is_none_or(|(s, _)| score < *s) {
+            best = Some((score, choice));
+        }
+    }
+    best.map(|(_, choice)| choice).ok_or_else(|| "sem formato de vídeo muxado".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +923,54 @@ mod tests {
     }
 
     #[test]
+    fn continuation_token_both_envelopes() {
+        let page1 = json!({ "contents": { "sectionListRenderer": { "contents": [
+            { "musicShelfRenderer": { "contents": [] } },
+            { "continuationItemRenderer": { "continuationEndpoint": { "continuationCommand": { "token": "TOK1" } } } }
+        ] } } });
+        assert_eq!(continuation_token(&page1).as_deref(), Some("TOK1"));
+        let page2 = json!({ "continuationContents": { "sectionListContinuation": {
+            "contents": [], "continuations": [{ "nextContinuationData": { "continuation": "TOK2" } }]
+        } } });
+        assert_eq!(continuation_token(&page2).as_deref(), Some("TOK2"));
+        assert_eq!(continuation_token(&json!({ "contents": [] })), None);
+    }
+
+    #[test]
+    fn shows_parse_only_mpsp_rows() {
+        let mut item = list_item("ignored", "My Show", "Some Author", "x");
+        item["musicResponsiveListItemRenderer"]["navigationEndpoint"] =
+            json!({ "browseEndpoint": { "browseId": "MPSP123" } });
+        let response = json!({ "contents": { "sectionListRenderer": { "contents": [
+            { "musicShelfRenderer": { "contents": [item, list_item("v2", "Not A Show", "Nope", "1:00")] } }
+        ] } } });
+        let shows = parse_shows(&response);
+        assert_eq!(shows.len(), 1);
+        assert_eq!(shows[0].browse_id, "MPSP123");
+        assert_eq!(shows[0].title, "My Show");
+        assert!(shows[0].author.contains("Some Author"));
+    }
+
+    #[test]
+    fn show_episodes_parse_multiline_rows() {
+        let response = json!({
+            "header": { "musicResponsiveHeaderRenderer": { "title": { "runs": [{ "text": "The Show" }] } } },
+            "contents": [{ "musicMultiRowListItemRenderer": {
+                "title": { "runs": [{ "text": "Episode 1" }] },
+                "subtitle": { "runs": [{ "text": "1 hour ago" }] },
+                "onTap": { "watchEndpoint": { "videoId": "ep000000001" } },
+                "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [{ "url": "https://img/p.jpg" }] } } }
+            } }]
+        });
+        let tracks = parse_show_episodes(&response);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].video_id, "ep000000001");
+        assert_eq!(tracks[0].title, "Episode 1");
+        assert_eq!(tracks[0].artist, "The Show");
+        assert_eq!(tracks[0].thumb, "https://img/p.jpg");
+    }
+
+    #[test]
     fn next_parse_panel_rows() {
         let response = json!({ "contents": [{ "playlistPanelVideoRenderer": {
             "videoId": "vid1",
@@ -626,6 +981,22 @@ mod tests {
         let tracks = parse_next_tracks(&response);
         assert_eq!(tracks.len(), 1);
         assert_eq!((tracks[0].video_id.as_str(), tracks[0].duration_secs), ("vid1", Some(179)));
+    }
+
+    #[test]
+    fn direct_video_prefers_smallest_muxed_mp4() {
+        let client = &PLAYER_CLIENTS[0];
+        let response = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": { "formats": [
+                { "itag": 22, "mimeType": "video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"", "width": 1280, "height": 720, "url": "https://googlevideo.example/720" },
+                { "itag": 18, "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", "width": 640, "height": 360, "url": "https://googlevideo.example/360" },
+                { "itag": 137, "mimeType": "video/mp4", "width": 1920, "height": 1080, "signatureCipher": "s=x&url=https://y" }
+            ] }
+        });
+        let choice = parse_direct_video(&response, client).unwrap();
+        assert_eq!(choice.itag, 18);
+        assert_eq!((choice.width, choice.height), (640, 360));
     }
 
     #[test]
@@ -664,6 +1035,7 @@ mod tests {
             artist: "Singer".into(),
             duration_secs: Some(213),
             thumb: "https://img/x.jpg".into(),
+            kind: crate::model::KIND_TRACK,
         };
         let station = track.to_station();
         assert_eq!(station.uuid, "dQw4w9WgXcQ");
