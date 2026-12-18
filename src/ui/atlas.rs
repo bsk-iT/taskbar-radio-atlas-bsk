@@ -483,7 +483,7 @@ impl Atlas {
                 self.set_list(Mode::TrackSearch, Vec::new(), false);
             }
         }
-        Vec::new()
+        self.drain_queued()
     }
 
     /// Open the lyrics surface for whatever is playing (lines arrive via `apply_lyrics`).
@@ -634,10 +634,10 @@ impl Atlas {
         self.start_fetch(Request::SubsonicSearch(query)).into_iter().collect()
     }
 
-    pub fn apply_subsonic_results(&mut self, request: Request, result: Result<Vec<crate::subsonic::Song>, String>) {
+    pub fn apply_subsonic_results(&mut self, request: Request, result: Result<Vec<crate::subsonic::Song>, String>) -> Vec<Effect> {
         self.fetching = None;
         if !self.still_wanted(&request) {
-            return;
+            return Vec::new();
         }
         match result {
             Ok(songs) => {
@@ -650,6 +650,7 @@ impl Atlas {
                 self.set_list(Mode::SubsonicSearch, Vec::new(), false);
             }
         }
+        self.drain_queued()
     }
 
     pub fn browse_country(&mut self, code: &str, name: &str) -> Vec<Effect> {
@@ -744,6 +745,13 @@ impl Atlas {
         self.fetch_error.clear();
         self.fetching = Some(request.clone());
         Some(Effect::Fetch(request))
+    }
+
+    fn drain_queued(&mut self) -> Vec<Effect> {
+        match self.queued.take() {
+            Some(request) => self.start_fetch(request).into_iter().collect(),
+            None => Vec::new(),
+        }
     }
 
     fn still_wanted(&self, request: &Request) -> bool {

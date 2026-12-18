@@ -964,7 +964,7 @@ fn try_addon_download(station: &Station, control: &Control) -> Option<std::path:
             let manifest2 = manifest.clone();
             let track_id = best.id.clone();
             let stem = format!("addon-{}", station.uuid);
-            let outcome = download_url_temp(&stream.url, &[], &stem, stream.extension(), move || {
+            let outcome = download_url_temp(&stream.url, &[], &stem, stream.extension(), true, false, move || {
                 let fresh = crate::addons::Client::new(&base).ok_or_else(|| "addon inválido".to_string())?;
                 Ok(fresh.stream(&track_id, &manifest2)?.url)
             });
@@ -1010,7 +1010,7 @@ fn download_stream_temp(
 ) -> Result<std::path::PathBuf, String> {
     let mut choice = client.resolve_stream_with(video_id, identity)?;
     let path = temp_path(stem, yt_temp_ext(&choice.mime));
-    download_ranges(&mut choice.url, &choice.media_headers, &path, &mut || {
+    download_ranges(&mut choice.url, &choice.media_headers, &path, true, false, &mut || {
         Ok(client.resolve_stream_with(video_id, identity)?.url)
     })?;
     Ok(path)
@@ -1035,12 +1035,14 @@ fn download_url_temp(
     headers: &[(String, String)],
     stem: &str,
     ext: &str,
+    https_only: bool,
+    allow_private: bool,
     reresolve: impl FnMut() -> Result<String, String>,
 ) -> Result<std::path::PathBuf, String> {
     let path = temp_path(stem, ext);
     let mut owned = url.to_owned();
     let mut reresolve = reresolve;
-    download_ranges(&mut owned, headers, &path, &mut reresolve)?;
+    download_ranges(&mut owned, headers, &path, https_only, allow_private, &mut reresolve)?;
     Ok(path)
 }
 
@@ -1050,6 +1052,8 @@ fn download_ranges(
     url: &mut String,
     base_headers: &[(String, String)],
     path: &std::path::Path,
+    https_only: bool,
+    allow_private: bool,
     reresolve: &mut dyn FnMut() -> Result<String, String>,
 ) -> Result<(), String> {
     let mut reresolves = 0u32;
@@ -1074,7 +1078,8 @@ fn download_ranges(
             connect_timeout: Duration::from_secs(10),
             timeout: Duration::from_secs(60),
             max_body: CHUNK as usize,
-            https_only: true,
+            https_only,
+            allow_private,
             headers,
             ..Default::default()
         };
@@ -1163,7 +1168,7 @@ unsafe fn play_subsonic(id: u64, station: &Station, control: &Control, events: &
     );
     let ext = if station.codec.is_empty() { "bin" } else { station.codec.as_str() };
     let song_id = station.uuid.clone();
-    let path = download_url_temp(&url, &[], &stem, ext, move || Ok(client.stream_url(&song_id)))?;
+    let path = download_url_temp(&url, &[], &stem, ext, false, true, move || Ok(client.stream_url(&song_id)))?;
     *control.settings.source_label.lock().unwrap() = "Subsonic".to_owned();
     let result = play_vod_file(id, station, control, events, &path);
     let _ = std::fs::remove_file(path);
@@ -1189,7 +1194,7 @@ unsafe fn play_podcast(id: u64, station: &Station, control: &Control, events: &S
                     .take(48)
                     .collect::<String>()
             );
-            let path = download_url_temp(url, &[], &stem, podcast_ext(url), || Err("sem re-resolve".into()))?;
+            let path = download_url_temp(url, &[], &stem, podcast_ext(url), false, false, || Err("sem re-resolve".into()))?;
             let result = play_vod_file(id, station, control, events, &path);
             let _ = std::fs::remove_file(path);
             result

@@ -197,26 +197,35 @@ pub fn b64_encode(data: &[u8]) -> String {
 }
 
 pub fn b64_decode(text: &str) -> Option<Vec<u8>> {
-    let mut vals = Vec::new();
-    for c in text.bytes() {
-        if c == b'=' {
-            break;
-        }
+    // Canonical form only: length multiple of 4, alphabet chars, padding (≤2) only at the end.
+    if text.len() % 4 != 0 {
+        return None;
+    }
+    let pad = text.bytes().rev().take_while(|&b| b == b'=').count();
+    if pad > 2 {
+        return None;
+    }
+    let body = &text[..text.len() - pad];
+    let mut vals = Vec::with_capacity(body.len());
+    for c in body.bytes() {
         vals.push(B64.iter().position(|&x| x == c)? as u32);
     }
+    let mut padded = vals.clone();
+    while padded.len() % 4 != 0 {
+        padded.push(0);
+    }
     let mut out = Vec::new();
-    for chunk in vals.chunks(4) {
+    for chunk in padded.chunks(4) {
         let mut n = 0u32;
         for (i, v) in chunk.iter().enumerate() {
             n |= v << (18 - 6 * i);
         }
         out.push((n >> 16) as u8);
-        if chunk.len() > 2 {
-            out.push((n >> 8) as u8);
-        }
-        if chunk.len() > 3 {
-            out.push(n as u8);
-        }
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
+    }
+    for _ in 0..pad {
+        out.pop();
     }
     Some(out)
 }
@@ -347,6 +356,11 @@ mod tests {
             assert_eq!(b64_decode(&b64_encode(data)).unwrap(), data);
         }
         assert_eq!(b64_decode("!!not-b64!!"), None);
+        assert_eq!(b64_decode("QQ"), None);
+        assert_eq!(b64_decode("QQ==QQ"), None);
+        assert_eq!(b64_decode("Q==="), None);
+        assert_eq!(b64_decode("QQ==").unwrap(), b"A");
+        assert_eq!(b64_decode("QUI=").unwrap(), b"AB");
     }
 
     #[test]

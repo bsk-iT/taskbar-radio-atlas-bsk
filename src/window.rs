@@ -1168,7 +1168,8 @@ impl App {
                     if let Err(e) = &result {
                         crate::diag::event("catalog", e);
                     }
-                    self.atlas.apply_subsonic_results(request, result);
+                    let effects = self.atlas.apply_subsonic_results(request, result);
+                    self.run_effects(effects);
                     self.invalidate();
                 }
                 Done::LocalFiles(result) => {
@@ -2175,8 +2176,8 @@ impl App {
             return;
         }
         let text = self.edit_text();
-        if self.atlas.mode() == Mode::TrackSearch {
-            // No local preview for track search: debounced remote fetch only.
+        if matches!(self.atlas.mode(), Mode::TrackSearch | Mode::SubsonicSearch) {
+            // No local preview for remote searches: debounced remote fetch only.
             unsafe {
                 if text.trim().is_empty() {
                     let _ = KillTimer(self.hwnd, TIMER_SEARCH);
