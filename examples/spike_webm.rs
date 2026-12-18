@@ -33,15 +33,15 @@ fn probe(path: &str) {
     }
     match unsafe { reader.GetNativeMediaType(0, 0) } {
         Ok(native) => {
-            let rate = native.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(0);
-            let ch = native.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(0);
+            let rate = unsafe { native.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }.unwrap_or(0);
+            let ch = unsafe { native.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }.unwrap_or(0);
             line.push_str(&format!(" native=OK rate={rate} ch={ch}"));
             if let Ok(out) = unsafe { MFCreateMediaType() } {
-                let _ = out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
-                let _ = out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float);
-                let _ = out.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
-                let _ = out.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, ch);
-                let _ = out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
+                let _ = unsafe { out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio) };
+                let _ = unsafe { out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float) };
+                let _ = unsafe { out.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate) };
+                let _ = unsafe { out.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, ch) };
+                let _ = unsafe { out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32) };
                 match unsafe { reader.SetCurrentMediaType(0, None, &out) } {
                     Ok(()) => line.push_str(" setfloat=OK"),
                     Err(e) => line.push_str(&format!(" setfloat=ERR {}", hr(e))),
