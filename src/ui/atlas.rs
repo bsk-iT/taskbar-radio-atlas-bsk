@@ -479,6 +479,7 @@ impl Atlas {
             return Vec::new();
         }
         match result {
+            Ok(tracks) => {
                 self.tracks = tracks.clone();
                 let rows = tracks.iter().map(crate::yt::Track::to_station).collect();
                 self.set_list(Mode::TrackSearch, rows, true);
@@ -655,6 +656,7 @@ impl Atlas {
             return Vec::new();
         }
         match result {
+            Ok(songs) => {
                 self.songs = songs.clone();
                 let rows = songs.iter().map(crate::subsonic::Song::to_station).collect();
                 self.set_list(Mode::SubsonicSearch, rows, false);
