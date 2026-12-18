@@ -254,6 +254,8 @@ struct App {
     target: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     logo_bitmap: Option<ID2D1Bitmap>,
+    video_bitmap: Option<ID2D1Bitmap>,
+    video_frame_key: usize,
     painter: GlobePainter,
     fonts: Rc<Fonts>,
     globe: Globe,
@@ -515,6 +517,8 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
         target: None,
         brush: None,
         logo_bitmap: None,
+        video_bitmap: None,
+        video_frame_key: 0,
         painter: GlobePainter::new()?,
         fonts: Rc::new(Fonts::new()?),
         globe,
@@ -1120,11 +1124,13 @@ impl App {
                             self.player.set_resume_hint(hint);
                         }
                     }
+                    self.player.set_prefer_video(self.ui_mode == UiMode::Video);
                     self.player.play(stations, index);
                 }
                 Effect::PlayTracks(tracks, index) => {
                     self.player_error.clear();
                     self.err_expanded = false;
+                    self.player.set_prefer_video(self.ui_mode == UiMode::Video);
                     self.player.play_tracks(tracks, index);
                 }
                 Effect::FetchPodcast(url) => {
@@ -1161,6 +1167,7 @@ impl App {
                             .unwrap_or(0);
                         self.player.set_resume_hint(hint);
                     }
+                    self.player.set_prefer_video(false);
                     self.player.play_subsonic(songs, index);
                 }
                 Effect::PlayPodcasts(episodes, index) => {
@@ -1177,6 +1184,7 @@ impl App {
                             .unwrap_or(0);
                         self.player.set_resume_hint(hint);
                     }
+                    self.player.set_prefer_video(false);
                     self.player.play_podcasts(episodes, index);
                 }
                 Effect::SearchText(text) => self.deferred.push(Deferred::EditText(text)),
@@ -2760,9 +2768,18 @@ impl App {
             return Ok(());
         }
         if self.ui_mode != UiMode::Radio {
-            // Stage per mode: album cover / podcast image / video poster (live frames in the video spike).
+            // Stage per mode: live video frames / album cover / podcast image.
             c.fill(l.map, t.map_background(), 1.0);
-            if self.logo_shown() {
+            if self.ui_mode == UiMode::Video {
+                if let Some(frame) = &self.status.video_frame {
+                    self.paint_video_frame(target, l.globe, frame)?;
+                } else if self.logo_shown() {
+                    self.paint_logo(target, l.globe)?;
+                } else {
+                    c.round(l.globe, 8.0, t.control_fill(), 1.0);
+                    c.text(l.globe, "Nada tocando", &c.fonts.body, t.foreground, 0.56, Align::Centre);
+                }
+            } else if self.logo_shown() {
                 self.paint_logo(target, l.globe)?;
             } else {
                 c.round(l.globe, 8.0, t.control_fill(), 1.0);
@@ -3060,6 +3077,46 @@ impl App {
             lines.push(String::new());
         }
         lines
+    }
+
+    /// Video stage (F13): latest decoded frame as a bitmap, aspect-fill cropped into the stage.
+    fn paint_video_frame(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        dest: Rect,
+        frame: &std::sync::Arc<taskbar_radio_atlas_bsk::player::VideoFrame>,
+    ) -> Result<()> {
+        let key = std::sync::Arc::as_ptr(frame) as usize;
+        if self.video_frame_key != key || self.video_bitmap.is_none() {
+            self.video_bitmap = Some(target.CreateBitmap(
+                D2D_SIZE_U { width: frame.width, height: frame.height },
+                Some(frame.bgra.as_ptr().cast()),
+                frame.width * 4,
+                &D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                },
+            )?);
+            self.video_frame_key = key;
+        }
+        let (fw, fh) = (frame.width as f32, frame.height as f32);
+        let scale = (dest.w / fw).max(dest.h / fh);
+        let (sw, sh) = (dest.w / scale, dest.h / scale);
+        let src = Rect::new((fw - sw) / 2.0, (fh - sh) / 2.0, sw, sh);
+        unsafe {
+            target.DrawBitmap(
+                self.video_bitmap.as_ref().expect("created above"),
+                Some(&d2d(dest)),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                Some(&d2d(src)),
+            );
+        }
+        Ok(())
     }
 
     fn paint_logo(&mut self, target: &ID2D1RenderTarget, r: Rect) -> Result<()> {

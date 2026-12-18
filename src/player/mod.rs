@@ -14,16 +14,17 @@ pub mod stream;
 pub use output::Output;
 
 use std::io::Read;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_INVALIDATED;
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED};
 
 use crate::model::{self, Station};
 use crate::net;
@@ -35,6 +36,14 @@ use stream::{ChannelReader, Demuxer, TitleSink, Unit};
 /// Failure messages (radio-status.lua:143), shown by the UI.
 pub const DISCONNECTED: &str = "Stream desconectado";
 pub const UNPLAYABLE: &str = "Não foi possível tocar esta estação";
+
+/// One decoded video frame for the stage (F13 video mode), tightly packed BGRA, top-down.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoFrame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
 
 /// Player state for the UI and media controls (the original's status JSON, backend.md §2.5).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -70,6 +79,8 @@ pub struct Status {
     pub duration_secs: Option<u64>,
     /// Media source label for the badge ("FLAC 24/96 via Demo", "YouTube Music"), empty = none.
     pub source_label: String,
+    /// Latest decoded video frame (F13 video stage), when the session produces video.
+    pub video_frame: Option<Arc<VideoFrame>>,
 }
 
 enum Command {
@@ -103,6 +114,8 @@ enum Command {
     Fallback(u64, Option<Station>),
     Title(u64, String),
     Loaded(u64),
+    Frame(u64, Arc<VideoFrame>),
+    SetPreferVideo(bool),
     Ended(u64, String),
     Quit,
 }
@@ -152,6 +165,8 @@ struct Settings {
     duration_hint: AtomicU64,
     eq_preset: AtomicU8,
     resume_hint: AtomicU64,
+    /// F13: the UI is in Vídeos mode, so VOD sessions prefer the muxed video stream.
+    prefer_video: AtomicBool,
 }
 impl Settings {
     /// mpv's volume curve: cubic, so the slider feels even. The sleep fade multiplies on top,
@@ -233,6 +248,7 @@ impl Player {
             duration_hint: AtomicU64::new(0),
             eq_preset: AtomicU8::new(0),
             resume_hint: AtomicU64::new(0),
+            prefer_video: AtomicBool::new(false),
         });
         let (tx, rx) = mpsc::channel();
         let published = Arc::new(Published { status: Mutex::new(Status::default()), notify: Box::new(notify) });
@@ -245,6 +261,7 @@ impl Player {
             failure: None,
             loaded: false,
             title: String::new(),
+            video_frame: None,
             reconnect: false,
             attempts: 0,
             generation: 0,
@@ -312,6 +329,11 @@ impl Player {
         Ok(())
     }
     /// Opt-in: retry a dropped stream with backoff, then fall back to a similar station.
+    /// F13: prefer muxed video for VOD tracks (set from the UI mode at activation time).
+    pub fn set_prefer_video(&self, on: bool) {
+        self.send(Command::SetPreferVideo(on));
+    }
+
     pub fn set_reconnect(&self, on: bool) {
         self.send(Command::SetReconnect(on));
     }
@@ -419,6 +441,7 @@ struct Engine {
     failure: Option<(String, String)>,
     loaded: bool,
     title: String,
+    video_frame: Option<Arc<VideoFrame>>,
     reconnect: bool,
     attempts: u32,
     generation: u64,
@@ -598,6 +621,9 @@ impl Engine {
             | Command::Fallback(..)
             | Command::TrackEnded(..)
             | Command::AppendTracks(..) => {}
+            Command::SetPreferVideo(on) => self.settings.prefer_video.store(on, Relaxed),
+            Command::Frame(id, frame) if current(id, &self.session) => self.video_frame = Some(frame),
+            Command::Frame(..) => {}
             Command::Title(id, title) if current(id, &self.session) => self.title = title,
             Command::Loaded(id) if current(id, &self.session) => {
                 self.loaded = true;
@@ -737,6 +763,7 @@ impl Engine {
         self.paused = false;
         self.loaded = false;
         self.title.clear();
+        self.video_frame = None;
         let Some(station) = self.queue.get(self.position).cloned() else { return };
         self.next_id += 1;
         let id = self.next_id;
@@ -791,6 +818,7 @@ impl Engine {
                 None
             },
             source_label: self.settings.source_label.lock().unwrap().clone(),
+            video_frame: self.video_frame.clone(),
         }
     }
 }
@@ -985,6 +1013,18 @@ unsafe fn play_vod(id: u64, station: &Station, control: &Control, events: &Sende
         let _ = std::fs::remove_file(path);
         return result;
     }
+    // F13 Vídeos mode: muxed MP4 first (audio+video in one file); any failure falls to audio.
+    if control.settings.prefer_video.load(Relaxed) {
+        let client = crate::yt::Client::new();
+        for identity in &crate::yt::PLAYER_CLIENTS {
+            if let Ok(path) = download_video_temp(&client, identity, &station.url, &station.uuid) {
+                *control.settings.source_label.lock().unwrap() = "YouTube".to_owned();
+                let result = play_vod_file(id, station, control, events, &path);
+                let _ = std::fs::remove_file(path);
+                return result;
+            }
+        }
+    }
     // A client can mint a URL the CDN then refuses (403 by client/IP): walk mint+download pairs.
     let client = crate::yt::Client::new();
     let mut errors = Vec::new();
@@ -1012,6 +1052,20 @@ fn download_stream_temp(
     let path = temp_path(stem, yt_temp_ext(&choice.mime));
     download_ranges(&mut choice.url, &choice.media_headers, &path, true, false, &mut || {
         Ok(client.resolve_stream_with(video_id, identity)?.url)
+    })?;
+    Ok(path)
+}
+
+fn download_video_temp(
+    client: &crate::yt::Client,
+    identity: &crate::yt::PlayerClient,
+    video_id: &str,
+    stem: &str,
+) -> Result<std::path::PathBuf, String> {
+    let mut choice = client.resolve_video_with(video_id, identity)?;
+    let path = temp_path(stem, "mp4");
+    download_ranges(&mut choice.url, &choice.media_headers, &path, true, false, &mut || {
+        Ok(client.resolve_video_with(video_id, identity)?.url)
     })?;
     Ok(path)
 }
@@ -1262,6 +1316,327 @@ unsafe fn play_vod_file(
     play_reader(id, station, control, events, reader)
 }
 
+// ---- F13 video stage: decoder MFT beside the audio reader (spike-proven path) ----
+
+#[derive(Clone, Copy, PartialEq)]
+enum Planar {
+    Nv12,
+    Iyuv,
+}
+
+struct VideoPipe {
+    mft: IMFTransform,
+    sample: IMFSample,
+    buffer: IMFMediaBuffer,
+    own: bool,
+    planar: Planar,
+    width: u32,
+    height: u32,
+    stride_y: usize,
+    stride_c: usize,
+    next_ts: i64,
+    last_sent: i64,
+    eof: bool,
+}
+
+fn fourcc4(s: &[u8; 4]) -> GUID {
+    GUID::from_values(u32::from_le_bytes(*s), 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71])
+}
+
+unsafe fn find_video_decoder(subtype: GUID) -> Result<IMFTransform, String> {
+    let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
+    let mut list = std::ptr::null_mut();
+    let mut count = 0;
+    MFTEnumEx(
+        MFT_CATEGORY_VIDEO_DECODER,
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+        Some(&input),
+        None,
+        &mut list,
+        &mut count,
+    )
+    .map_err(hr)?;
+    if count == 0 {
+        return Err("sem decodificador de vídeo neste Windows".into());
+    }
+    let items = std::slice::from_raw_parts_mut(list, count as usize);
+    let result = items[0].as_ref().map_or(Err("codec de vídeo não encontrado".to_owned()), |a| a.ActivateObject().map_err(hr));
+    for item in items {
+        drop(item.take());
+    }
+    CoTaskMemFree(Some(list.cast()));
+    result
+}
+
+/// Picks an NV12 (preferred) or IYUV decoder output and negotiates it.
+unsafe fn negotiate_video(mft: &IMFTransform) -> Result<(Planar, u32, u32, usize, usize), String> {
+    let mut index = 0;
+    while let Ok(t) = mft.GetOutputAvailableType(0, index) {
+        let st = t.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default();
+        let planar = if st == fourcc4(b"NV12") {
+            Planar::Nv12
+        } else if st == fourcc4(b"IYUV") {
+            Planar::Iyuv
+        } else {
+            index += 1;
+            continue;
+        };
+        let frame64 = t.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
+        let (w, h) = ((frame64 >> 32) as u32, (frame64 & 0xFFFF_FFFF) as u32);
+        if w == 0 || h == 0 {
+            index += 1;
+            continue;
+        }
+        let stride_y = t
+            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+            .map(|v| (v as i32).unsigned_abs() as usize)
+            .unwrap_or(w as usize);
+        mft.SetOutputType(0, &t, 0).map_err(hr)?;
+        let stride_c = match planar {
+            Planar::Nv12 => stride_y,
+            Planar::Iyuv => stride_y / 2,
+        };
+        return Ok((planar, w, h, stride_y, stride_c));
+    }
+    Err("sem saída NV12/IYUV no decodificador de vídeo".into())
+}
+
+unsafe fn setup_video(reader: &IMFSourceReader) -> Option<VideoPipe> {
+    let fail = |e: String| {
+        crate::diag::event("player", &format!("video setup: {e}"));
+        None
+    };
+    let index = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    let native = match reader.GetNativeMediaType(index, 0) {
+        Ok(n) => n,
+        Err(e) => return fail(hr(e)),
+    };
+    if native.GetGUID(&MF_MT_MAJOR_TYPE).unwrap_or_default() != MFMediaType_Video {
+        return None;
+    }
+    let subtype = native.GetGUID(&MF_MT_SUBTYPE).ok()?;
+    let mft = match find_video_decoder(subtype) {
+        Ok(m) => m,
+        Err(e) => return fail(e),
+    };
+    if let Err(e) = mft.SetInputType(0, &native, 0) {
+        return fail(hr(e));
+    }
+    let (planar, width, height, stride_y, stride_c) = match negotiate_video(&mft) {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    let info = match mft.GetOutputStreamInfo(0) {
+        Ok(i) => i,
+        Err(e) => return fail(hr(e)),
+    };
+    let own = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0;
+    let buffer = match MFCreateMemoryBuffer(info.cbSize.max(65536)) {
+        Ok(b) => b,
+        Err(e) => return fail(hr(e)),
+    };
+    let sample = match MFCreateSample() {
+        Ok(s) => s,
+        Err(e) => return fail(hr(e)),
+    };
+    if own {
+        let _ = sample.AddBuffer(&buffer);
+    }
+    Some(VideoPipe {
+        mft,
+        sample,
+        buffer,
+        own,
+        planar,
+        width,
+        height,
+        stride_y,
+        stride_c,
+        next_ts: i64::MIN,
+        last_sent: i64::MIN / 2,
+        eof: false,
+    })
+}
+
+unsafe fn read_video_sample(reader: &IMFSourceReader) -> Result<Option<(i64, IMFSample)>, String> {
+    let index = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    loop {
+        let mut flags = 0u32;
+        let mut ts: i64 = 0;
+        let mut sample: Option<IMFSample> = None;
+        reader.ReadSample(index, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).map_err(hr)?;
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            return Ok(None);
+        }
+        if let Some(s) = sample {
+            return Ok(Some((ts, s)));
+        }
+    }
+}
+
+impl VideoPipe {
+    unsafe fn flush(&mut self) {
+        let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        self.next_ts = i64::MIN;
+        self.last_sent = i64::MIN / 2;
+        self.eof = false;
+    }
+
+    unsafe fn renegotiate(&mut self) -> Result<(), String> {
+        let (planar, w, h, sy, sc) = negotiate_video(&self.mft)?;
+        self.planar = planar;
+        self.width = w;
+        self.height = h;
+        self.stride_y = sy;
+        self.stride_c = sc;
+        let info = self.mft.GetOutputStreamInfo(0).map_err(hr)?;
+        let own = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0;
+        if own != self.own || info.cbSize > self.buffer.GetMaxLength().unwrap_or(0) {
+            let buffer = MFCreateMemoryBuffer(info.cbSize.max(65536)).map_err(hr)?;
+            let sample = MFCreateSample().map_err(hr)?;
+            sample.AddBuffer(&buffer).map_err(hr)?;
+            self.sample = sample;
+            self.buffer = buffer;
+            self.own = own;
+        }
+        Ok(())
+    }
+
+    unsafe fn drain(&mut self, audio_ts: i64, latest: &mut Option<(i64, Arc<VideoFrame>)>) -> Result<(), String> {
+        loop {
+            let mut out = MFT_OUTPUT_DATA_BUFFER::default();
+            if self.own {
+                self.buffer.SetCurrentLength(0).map_err(hr)?;
+                out.pSample = ManuallyDrop::new(Some(self.sample.clone()));
+            }
+            let mut status = 0u32;
+            let result = self.mft.ProcessOutput(0, std::slice::from_mut(&mut out), &mut status);
+            let produced = ManuallyDrop::take(&mut out.pSample);
+            drop(ManuallyDrop::take(&mut out.pEvents));
+            match result {
+                Ok(()) => {}
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    self.renegotiate()?;
+                    continue;
+                }
+                Err(e) => return Err(hr(e)),
+            }
+            let Some(produced) = produced else { break };
+            let ts = produced.GetSampleTime().unwrap_or(0);
+            // Drop frames far ahead of the audio clock or older than the send throttle (~30 fps).
+            if ts > audio_ts + 400_000 || ts < self.last_sent + 330_000 {
+                continue;
+            }
+            let buffer = produced.ConvertToContiguousBuffer().map_err(hr)?;
+            let mut data = std::ptr::null_mut();
+            let mut len = 0u32;
+            buffer.Lock(&mut data, None, Some(&mut len)).map_err(hr)?;
+            let bytes = if data.is_null() || len == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(data, len as usize).to_vec()
+            };
+            let _ = buffer.Unlock();
+            if let Some(bgra) = planar_to_bgra(&bytes, self.width, self.height, self.planar, self.stride_y, self.stride_c) {
+                *latest = Some((ts, Arc::new(VideoFrame { width: self.width, height: self.height, bgra })));
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn feed(
+        &mut self,
+        reader: &IMFSourceReader,
+        id: u64,
+        audio_ts: i64,
+        events: &Sender<Command>,
+    ) -> Result<(), String> {
+        if self.eof {
+            return Ok(());
+        }
+        let mut latest: Option<(i64, Arc<VideoFrame>)> = None;
+        for _ in 0..8 {
+            if self.next_ts > audio_ts + 2_000_000 {
+                break;
+            }
+            let Some((ts, sample)) = read_video_sample(reader)? else {
+                self.eof = true;
+                break;
+            };
+            self.next_ts = ts;
+            match self.mft.ProcessInput(0, &sample, 0) {
+                Ok(()) => {}
+                Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                    self.drain(audio_ts, &mut latest)?;
+                    self.mft.ProcessInput(0, &sample, 0).map_err(hr)?;
+                }
+                Err(e) => return Err(hr(e)),
+            }
+            self.drain(audio_ts, &mut latest)?;
+        }
+        if let Some((ts, frame)) = latest {
+            self.last_sent = ts;
+            let _ = events.send(Command::Frame(id, frame));
+        }
+        Ok(())
+    }
+}
+
+/// Planar YUV (NV12/IYUV) to packed BGRA, BT.601 limited-range. `None` when the sample
+/// does not cover the expected planes (odd sizes included).
+fn planar_to_bgra(data: &[u8], w: u32, h: u32, planar: Planar, stride_y: usize, stride_c: usize) -> Option<Vec<u8>> {
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || w % 2 == 1 || h % 2 == 1 {
+        return None;
+    }
+    let y_size = stride_y.checked_mul(h)?;
+    let need = match planar {
+        Planar::Nv12 => y_size.checked_add(stride_c.checked_mul(h / 2)?)?,
+        Planar::Iyuv => y_size.checked_add(2 * stride_c.checked_mul(h / 2)?)?,
+    };
+    if data.len() < need {
+        return None;
+    }
+    fn conv(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
+        let c = y as f32 - 16.0;
+        let d = u as f32 - 128.0;
+        let e = v as f32 - 128.0;
+        let r = (1.164 * c + 1.596 * e).round().clamp(0.0, 255.0) as u8;
+        let g = (1.164 * c - 0.813 * e - 0.391 * d).round().clamp(0.0, 255.0) as u8;
+        let b = (1.164 * c + 2.018 * d).round().clamp(0.0, 255.0) as u8;
+        (b, g, r)
+    }
+    let mut out = vec![0u8; w * h * 4];
+    for yy in 0..h {
+        for xx in (0..w).step_by(2) {
+            let (u, v) = match planar {
+                Planar::Nv12 => {
+                    let i = y_size + (yy / 2) * stride_c + xx;
+                    (data[i], data[i + 1])
+                }
+                Planar::Iyuv => {
+                    let u = data[y_size + (yy / 2) * stride_c + xx / 2];
+                    let v = data[y_size + stride_c * (h / 2) + (yy / 2) * stride_c + xx / 2];
+                    (u, v)
+                }
+            };
+            for dx in 0..2 {
+                let (b, g, r) = conv(data[yy * stride_y + xx + dx], u, v);
+                let o = (yy * w + xx + dx) * 4;
+                out[o] = b;
+                out[o + 1] = g;
+                out[o + 2] = r;
+                out[o + 3] = 255;
+            }
+        }
+    }
+    Some(out)
+}
+
 unsafe fn play_reader(
     id: u64,
     station: &Station,
@@ -1295,6 +1670,12 @@ unsafe fn play_reader(
     out.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels).map_err(hr)?;
     out.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32).map_err(hr)?;
     reader.SetCurrentMediaType(0, None, &out).map_err(hr)?;
+    // F13 video stage: in Vídeos mode, decode the video stream alongside the audio.
+    let mut video_pipe = if control.settings.prefer_video.load(Relaxed) {
+        setup_video(&reader)
+    } else {
+        None
+    };
     let format = Format { rate, channels, bits: 16, float: false };
     let mut speaker =
         Speaker { control, output: None, epoch: 0, checked: Instant::now(), eq: eq::EqChain::flat(), eq_id: 0 };
@@ -1306,6 +1687,9 @@ unsafe fn play_reader(
             reader.SetCurrentPosition(&format, &position).map_err(hr)?;
             // Drain the sample still stamped before the seek point (F8 spike finding).
             let _ = read_vod_sample(&reader)?;
+            if let Some(pipe) = video_pipe.as_mut() {
+                pipe.flush();
+            }
             continue;
         }
         let Some((ts, float_pcm)) = read_vod_sample(&reader)? else { break };
@@ -1316,6 +1700,12 @@ unsafe fn play_reader(
         }
         speaker.write(&pcm16, format)?;
         control.settings.position_secs.store((ts / 10_000_000).max(0) as u64, Relaxed);
+        if let Some(pipe) = video_pipe.as_mut() {
+            if let Err(e) = pipe.feed(&reader, id, ts, events) {
+                crate::diag::event("player", &format!("video: {e}"));
+                video_pipe = None;
+            }
+        }
         if !loaded {
             loaded = true;
             let _ = events.send(Command::Title(id, station.name.clone()));
@@ -1450,6 +1840,7 @@ mod tests {
             failure: None,
             loaded: false,
             title: String::new(),
+            video_frame: None,
             reconnect: false,
             attempts: 0,
             generation: 0,
@@ -1472,9 +1863,27 @@ mod tests {
                 duration_hint: AtomicU64::new(0),
                 eq_preset: AtomicU8::new(0),
                 resume_hint: AtomicU64::new(0),
+                prefer_video: AtomicBool::new(false),
             }),
             tx,
         }
+    }
+
+    #[test]
+    fn nv12_gray_and_red() {
+        // 2x2 NV12: Y all 128, UV neutral -> mid gray on every pixel.
+        let gray = planar_to_bgra(&[128, 128, 128, 128, 128, 128], 2, 2, Planar::Nv12, 2, 2).unwrap();
+        assert_eq!(gray.len(), 16);
+        for px in gray.chunks_exact(4) {
+            assert!((px[0] as i32 - 130).abs() <= 2 && px[0] == px[2], "{px:?}");
+            assert_eq!(px[3], 255);
+        }
+        // Strong red chroma (V=255) pushes R up and B down.
+        let red = planar_to_bgra(&[76, 76, 76, 76, 85, 255], 2, 2, Planar::Nv12, 2, 2).unwrap();
+        assert!(red[2] > 180, "{red:?}");
+        assert!(red[0] < 90, "{red:?}");
+        // Short sample is refused, not panicked.
+        assert!(planar_to_bgra(&[128], 2, 2, Planar::Nv12, 2, 2).is_none());
     }
 
     fn station(uuid: &str) -> Station {
