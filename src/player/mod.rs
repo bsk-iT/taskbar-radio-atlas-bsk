@@ -1871,7 +1871,8 @@ mod tests {
         // 2x2 NV12: Y all 128, UV neutral -> mid gray on every pixel.
         let gray = planar_to_bgra(&[128, 128, 128, 128, 128, 128], 2, 2, Planar::Nv12, 2, 2).unwrap();
         assert_eq!(gray.len(), 16);
-        for px in gray.chunks_exact(4) {
+        for i in (0..gray.len()).step_by(4) {
+            let px = &gray[i..i + 4];
             assert!((px[0] as i32 - 130).abs() <= 2 && px[0] == px[2], "{px:?}");
             assert_eq!(px[3], 255);
         }

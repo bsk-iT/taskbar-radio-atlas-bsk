@@ -2771,7 +2771,8 @@ impl App {
             // Stage per mode: live video frames / album cover / podcast image.
             c.fill(l.map, t.map_background(), 1.0);
             if self.ui_mode == UiMode::Video {
-                if let Some(frame) = &self.status.video_frame {
+                let frame = self.status.video_frame.clone();
+                if let Some(frame) = &frame {
                     self.paint_video_frame(target, l.globe, frame)?;
                 } else if self.logo_shown() {
                     self.paint_logo(target, l.globe)?;
@@ -3088,7 +3089,8 @@ impl App {
     ) -> Result<()> {
         let key = std::sync::Arc::as_ptr(frame) as usize;
         if self.video_frame_key != key || self.video_bitmap.is_none() {
-            self.video_bitmap = Some(target.CreateBitmap(
+            self.video_bitmap = Some(unsafe {
+                target.CreateBitmap(
                 D2D_SIZE_U { width: frame.width, height: frame.height },
                 Some(frame.bgra.as_ptr().cast()),
                 frame.width * 4,
@@ -3100,7 +3102,8 @@ impl App {
                     dpiX: 96.0,
                     dpiY: 96.0,
                 },
-            )?);
+                )
+            }?);
             self.video_frame_key = key;
         }
         let (fw, fh) = (frame.width as f32, frame.height as f32);
