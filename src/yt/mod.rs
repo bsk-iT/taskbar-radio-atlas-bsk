@@ -583,7 +583,7 @@ pub fn parse_show_episodes(response: &Value) -> Vec<Track> {
                 }
                 String::new()
             }
-            Value::Array(items) => items.iter().find_map(show_title).unwrap_or_default(),
+            Value::Array(items) => items.iter().map(show_title).find(|t| !t.is_empty()).unwrap_or_default(),
             _ => String::new(),
         }
     }

@@ -1009,6 +1009,11 @@ impl Atlas {
             Request::Random(_) => self.mode() == Mode::Random && self.random_pending,
             Request::Search(text) => self.mode() == Mode::Search && self.search.trim() == text,
             Request::TrackSearch(text) => self.mode() == Mode::TrackSearch && self.search.trim() == text,
+            Request::TrackContinue(token) => {
+                matches!(self.mode(), Mode::TrackSearch | Mode::VideoSearch)
+                    && self.search_cont.as_deref() == Some(token.as_str())
+            }
+            Request::PodcastShows(text) => self.mode() == Mode::PodcastSearch && self.search.trim() == text,
             Request::SubsonicSearch(text) => self.mode() == Mode::SubsonicSearch && self.search.trim() == text,
             Request::Country(code) => self.mode() == Mode::Country && &self.browsed_country == code,
         }
@@ -1057,6 +1062,8 @@ impl Atlas {
             }
             Request::Search(_) | Request::ByTag(_) | Request::ByLanguage(_) => self.set_list(Mode::Search, rows, true),
             Request::TrackSearch(_) => self.set_list(Mode::TrackSearch, rows, true),
+            // Intercepted before Done::Fetch; kept for exhaustiveness.
+            Request::TrackContinue(_) | Request::PodcastShows(_) => {}
             Request::SubsonicSearch(_) => self.set_list(Mode::SubsonicSearch, rows, true),
             Request::Top => self.set_list(Mode::Trending, rows, true),
             Request::Tags => self.set_list(Mode::Tags, rows, true),
@@ -1429,7 +1436,10 @@ mod tests {
             thumb: String::new(),
         };
         let tracks = vec![track("AAAAAAAAAAA", "One", 61), track("BBBBBBBBBBB", "Two", 62)];
-        atlas.apply_track_search(Request::TrackSearch("a-ha".into()), Ok(tracks));
+        atlas.apply_track_search(
+            Request::TrackSearch("a-ha".into()),
+            Ok(crate::yt::SearchPage { tracks, continuation: None }),
+        );
         assert_eq!(atlas.display().len(), 2);
         assert_eq!(atlas.display()[1].url, "BBBBBBBBBBB");
         atlas.set_selection(Some(1), false);
@@ -1441,7 +1451,10 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // A late answer for a superseded query is ignored.
-        atlas.apply_track_search(Request::TrackSearch("other".into()), Ok(vec![]));
+        atlas.apply_track_search(
+            Request::TrackSearch("other".into()),
+            Ok(crate::yt::SearchPage { tracks: vec![], continuation: None }),
+        );
         assert_eq!(atlas.display().len(), 2);
     }
 
