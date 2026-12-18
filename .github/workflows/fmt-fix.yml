@@ -1,0 +1,34 @@
+name: fmt-fix
+
+# One-off: apply rustfmt in CI (no local cargo), commit as bot only if changed. Remove after use.
+on:
+  push:
+    branches: [feat/f13-modos]
+    paths:
+      - 'src/**'
+      - 'examples/**'
+      - .github/workflows/fmt-fix.yml
+
+permissions:
+  contents: write
+
+jobs:
+  fmt:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: rustfmt }
+      - name: Format and commit if changed
+        shell: pwsh
+        run: |
+          cargo fmt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git diff --stat
+          git diff --quiet
+          if ($LASTEXITCODE -eq 0) { echo "nothing to format"; exit 0 }
+          git add -A
+          git commit -m "style: rustfmt" -m "Gerado pelo workflow temporário fmt-fix."
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git push
