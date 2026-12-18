@@ -350,6 +350,23 @@ impl Client {
         self.post_player(client, video_id).and_then(|r| parse_direct_audio(&r, client))
     }
 
+    /// Resolve a muxed (audio+video) MP4 with one specific client identity (F13 video stage).
+    pub fn resolve_video_with(&self, video_id: &str, client: &PlayerClient) -> Result<VideoChoice, String> {
+        self.post_player(client, video_id).and_then(|r| parse_direct_video(&r, client))
+    }
+
+    /// Walk the direct-URL clients until one answers with a playable muxed video format.
+    pub fn resolve_video(&self, video_id: &str) -> Result<VideoChoice, String> {
+        let mut errors = Vec::new();
+        for client in &PLAYER_CLIENTS {
+            match self.resolve_video_with(video_id, client) {
+                Ok(choice) => return Ok(choice),
+                Err(e) => errors.push(format!("{}: {e}", client.name)),
+            }
+        }
+        Err(errors.join(" · "))
+    }
+
     /// Walk the direct-URL clients until one answers with a playable direct audio format.
     pub fn resolve_stream(&self, video_id: &str) -> Result<StreamChoice, String> {
         let mut errors = Vec::new();
@@ -788,6 +805,51 @@ pub fn parse_direct_audio(response: &Value, client: &PlayerClient) -> Result<Str
     best.map(|(_, choice)| choice).ok_or_else(|| "sem formato de áudio direto".to_owned())
 }
 
+/// A muxed MP4 stream choice for the video stage (F13): one file carries audio+video.
+#[derive(Clone, Debug)]
+pub struct VideoChoice {
+    pub url: String,
+    pub itag: u64,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub client_name: String,
+    pub media_headers: Vec<(String, String)>,
+}
+
+/// Smallest muxed MP4 at most 720p (itag18-class first): frames must decode in real time.
+pub fn parse_direct_video(response: &Value, client: &PlayerClient) -> Result<VideoChoice, String> {
+    let status = response["playabilityStatus"]["status"].as_str().unwrap_or("");
+    if status != "OK" {
+        let reason = response["playabilityStatus"]["reason"].as_str().unwrap_or(status);
+        return Err(reason.to_owned());
+    }
+    let formats = response["streamingData"]["formats"].as_array().cloned().unwrap_or_default();
+    let mut best: Option<(u32, VideoChoice)> = None;
+    for format in &formats {
+        let mime = format["mimeType"].as_str().unwrap_or("");
+        if !mime.starts_with("video/mp4") {
+            continue;
+        }
+        let Some(url) = format["url"].as_str().filter(|u| !u.is_empty()) else { continue };
+        let height = format["height"].as_u64().unwrap_or(0) as u32;
+        let score = if height > 0 && height <= 720 { height } else { u32::MAX };
+        let choice = VideoChoice {
+            url: url.to_owned(),
+            itag: format["itag"].as_u64().unwrap_or(0),
+            mime: mime.to_owned(),
+            width: format["width"].as_u64().unwrap_or(0) as u32,
+            height,
+            client_name: client.name.to_owned(),
+            media_headers: client.media_headers(),
+        };
+        if best.as_ref().is_none_or(|(s, _)| score < *s) {
+            best = Some((score, choice));
+        }
+    }
+    best.map(|(_, choice)| choice).ok_or_else(|| "sem formato de vídeo muxado".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -903,6 +965,22 @@ mod tests {
         let tracks = parse_next_tracks(&response);
         assert_eq!(tracks.len(), 1);
         assert_eq!((tracks[0].video_id.as_str(), tracks[0].duration_secs), ("vid1", Some(179)));
+    }
+
+    #[test]
+    fn direct_video_prefers_smallest_muxed_mp4() {
+        let client = &PLAYER_CLIENTS[0];
+        let response = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": { "formats": [
+                { "itag": 22, "mimeType": "video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"", "width": 1280, "height": 720, "url": "https://googlevideo.example/720" },
+                { "itag": 18, "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", "width": 640, "height": 360, "url": "https://googlevideo.example/360" },
+                { "itag": 137, "mimeType": "video/mp4", "width": 1920, "height": 1080, "signatureCipher": "s=x&url=https://y" }
+            ] }
+        });
+        let choice = parse_direct_video(&response, client).unwrap();
+        assert_eq!(choice.itag, 18);
+        assert_eq!((choice.width, choice.height), (640, 360));
     }
 
     #[test]
