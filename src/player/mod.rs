@@ -88,6 +88,8 @@ enum Command {
     PlayPodcasts(Vec<crate::podcasts::Episode>, usize),
     SetResumeHint(u64),
     SetAddons(Vec<crate::state::AddonEntry>),
+    SetSubsonic(Option<(crate::subsonic::Config, Vec<u8>)>),
+    PlaySubsonic(Vec<crate::subsonic::Song>, usize),
     PlayTracks(Vec<crate::yt::Track>, usize),
     AppendTracks(u64, Vec<crate::yt::Track>),
     SeekSecs(u64),
@@ -145,6 +147,7 @@ struct Settings {
     position_secs: AtomicU64,
     seek_request: Mutex<Option<u64>>,
     addons: Mutex<Vec<crate::state::AddonEntry>>,
+    subsonic: Mutex<Option<(crate::subsonic::Config, Vec<u8>)>>,
     source_label: Mutex<String>,
     duration_hint: AtomicU64,
     eq_preset: AtomicU8,
@@ -225,6 +228,7 @@ impl Player {
             position_secs: AtomicU64::new(0),
             seek_request: Mutex::new(None),
             addons: Mutex::new(Vec::new()),
+            subsonic: Mutex::new(None),
             source_label: Mutex::new(String::new()),
             duration_hint: AtomicU64::new(0),
             eq_preset: AtomicU8::new(0),
@@ -330,6 +334,14 @@ impl Player {
     /// Lossless add-on services consulted before YouTube for VOD tracks (lookup order).
     pub fn set_addons(&self, addons: Vec<crate::state::AddonEntry>) {
         self.send(Command::SetAddons(addons));
+    }
+    /// Configured Subsonic server + DPAPI-protected secret blob for VOD resolution.
+    pub fn set_subsonic(&self, config: Option<(crate::subsonic::Config, Vec<u8>)>) {
+        self.send(Command::SetSubsonic(config));
+    }
+    /// Play Subsonic songs (second queue kind besides tracks/episodes).
+    pub fn play_subsonic(&self, songs: Vec<crate::subsonic::Song>, index: usize) {
+        self.send(Command::PlaySubsonic(songs, index));
     }
     /// EQ preset by id (0 flat, 1 bass, 2 vocal); applied live to the running stream.
     pub fn set_eq_preset(&self, preset: u8) {
@@ -522,6 +534,16 @@ impl Engine {
                 }
             }
             Command::SetAddons(addons) => *self.settings.addons.lock().unwrap() = addons,
+            Command::SetSubsonic(config) => *self.settings.subsonic.lock().unwrap() = config,
+            Command::PlaySubsonic(songs, index) => {
+                if !songs.is_empty() {
+                    self.durations = songs.iter().map(|s| s.duration_secs).collect();
+                    self.queue = songs.iter().map(crate::subsonic::Song::to_station).collect();
+                    self.position = index.min(self.queue.len() - 1);
+                    self.reset_retry();
+                    self.start();
+                }
+            }
             Command::SetEq(preset) => self.settings.eq_preset.store(preset.min(2), Relaxed),
             Command::SetResumeHint(secs) => self.settings.resume_hint.store(secs, Relaxed),
             Command::PlayPodcasts(episodes, index) => {
@@ -779,7 +801,10 @@ fn run_session(id: u64, station: Station, control: Arc<Control>, events: Sender<
     control.cancel.cancel();
     if !control.stopped() {
         if result.is_ok()
-            && (is_video_id(&station.url) || station.url.starts_with("pod:") || station.url.starts_with("file:"))
+            && (is_video_id(&station.url)
+                || station.url.starts_with("pod:")
+                || station.url.starts_with("file:")
+                || station.url.starts_with("subsonic:"))
         {
             let _ = events.send(Command::TrackEnded(id));
         } else {
@@ -821,6 +846,9 @@ unsafe fn play_station(id: u64, station: &Station, control: &Control, events: &S
     if let Some(path) = station.url.strip_prefix("file:") {
         apply_resume_hint(control);
         return play_vod_file(id, station, control, events, std::path::Path::new(path));
+    }
+    if station.url.starts_with("subsonic:") {
+        return play_subsonic(id, station, control, events);
     }
     // Read per play, like the original reads state.json on each action.
     let allow_fake_ip = StateStore::new().and_then(|s| s.allow_fake_ip()).unwrap_or(false);
@@ -936,7 +964,7 @@ fn try_addon_download(station: &Station, control: &Control) -> Option<std::path:
             let manifest2 = manifest.clone();
             let track_id = best.id.clone();
             let stem = format!("addon-{}", station.uuid);
-            let outcome = download_url_temp(&stream.url, &[], &stem, stream.extension(), move || {
+            let outcome = download_url_temp(&stream.url, &[], &stem, stream.extension(), true, false, move || {
                 let fresh = crate::addons::Client::new(&base).ok_or_else(|| "addon inválido".to_string())?;
                 Ok(fresh.stream(&track_id, &manifest2)?.url)
             });
@@ -982,7 +1010,7 @@ fn download_stream_temp(
 ) -> Result<std::path::PathBuf, String> {
     let mut choice = client.resolve_stream_with(video_id, identity)?;
     let path = temp_path(stem, yt_temp_ext(&choice.mime));
-    download_ranges(&mut choice.url, &choice.media_headers, &path, &mut || {
+    download_ranges(&mut choice.url, &choice.media_headers, &path, true, false, &mut || {
         Ok(client.resolve_stream_with(video_id, identity)?.url)
     })?;
     Ok(path)
@@ -1007,12 +1035,14 @@ fn download_url_temp(
     headers: &[(String, String)],
     stem: &str,
     ext: &str,
+    https_only: bool,
+    allow_private: bool,
     reresolve: impl FnMut() -> Result<String, String>,
 ) -> Result<std::path::PathBuf, String> {
     let path = temp_path(stem, ext);
     let mut owned = url.to_owned();
     let mut reresolve = reresolve;
-    download_ranges(&mut owned, headers, &path, &mut reresolve)?;
+    download_ranges(&mut owned, headers, &path, https_only, allow_private, &mut reresolve)?;
     Ok(path)
 }
 
@@ -1022,76 +1052,125 @@ fn download_ranges(
     url: &mut String,
     base_headers: &[(String, String)],
     path: &std::path::Path,
+    https_only: bool,
+    allow_private: bool,
     reresolve: &mut dyn FnMut() -> Result<String, String>,
 ) -> Result<(), String> {
-    let mut reresolves = 0u32;
-    // googlevideo answers a bare full GET (even open-ended Range) with 403; bounded Range
-    // chunks are what its adaptive URLs are minted for. Download in 4 MiB ranges to a temp file.
-    use std::io::Write;
-    // googlevideo 403s long ranges on these URLs (CI sweeps: 512 KiB at offset 0 passes,
-    // at offset >0 only small ranges do); 64 KiB chunks are the proven-safe size.
-    const SMALL: u64 = 64 * 1024;
+    // googlevideo 403s long ranges (CI sweeps: 512 KiB at offset 0 passes, at offset >0 only
+    // small ranges do); 64 KiB is the proven-safe size. Bodies are streamed to disk in pieces,
+    // so a server that ignores Range (200 full body) works too — no per-response size ceiling.
+    use std::io::{Read, Seek, SeekFrom, Write};
     const CHUNK: u64 = 64 * 1024;
+    const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
     let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    // First range stays small: an end past EOF earns a 403 from this CDN. Its Content-Range
-    // teaches the total size, and later ranges are clamped to it.
     let mut offset = 0u64;
     let mut total: Option<u64> = None;
-    loop {
-        let want = if total.is_none() { SMALL } else { CHUNK };
-        let end = (offset + want).min(total.unwrap_or(u64::MAX));
+    let mut reresolves = 0u32;
+    let mut short_before = false;
+    'chunks: loop {
+        // First range stays small: an end past EOF earns a 403 from googlevideo. Its
+        // Content-Range teaches the total size, and later ranges are clamped to it.
+        let end = (offset + CHUNK).min(total.unwrap_or(u64::MAX));
         let mut headers = base_headers.to_vec();
         headers.push(("Range".to_owned(), format!("bytes={offset}-{}", end - 1)));
         let opts = net::Options {
             connect_timeout: Duration::from_secs(10),
             timeout: Duration::from_secs(60),
             max_body: CHUNK as usize,
-            https_only: true,
+            https_only,
+            allow_private,
             headers,
             ..Default::default()
         };
         // The CDN 403s after ~1 MiB of sequential ranges on one signed URL (session/burst
         // limit): back off and retry the same chunk; the caller re-resolves on lasting failure.
         let mut retries = 0u32;
-        let response = 'retry: loop {
-            let response = net::get(url.as_str(), &opts).map_err(|e| e.to_string())?;
-            if matches!(response.status, 200 | 206) || !matches!(response.status, 403 | 429) {
-                break response;
-            }
-            retries += 1;
-            if retries > 4 {
-                // Signed URLs hit a byte/session ceiling mid-file: mint a fresh one and resume.
-                if reresolves >= 6 {
-                    let _ = std::fs::remove_file(path);
-                    return Err(format!("HTTP {}", response.status));
+        let mut stream = 'retry: loop {
+            match net::open(url.as_str(), &opts) {
+                Ok(stream) if matches!(stream.status, 200 | 206) => break stream,
+                Ok(stream) if stream.status == 416 && offset > 0 => break 'chunks,
+                Ok(stream) if matches!(stream.status, 403 | 429) => {
+                    retries += 1;
+                    if retries > 4 {
+                        // Signed URLs hit a byte/session ceiling mid-file: mint a fresh one and resume.
+                        if reresolves >= 6 {
+                            let _ = std::fs::remove_file(path);
+                            return Err(format!("HTTP {}", stream.status));
+                        }
+                        reresolves += 1;
+                        *url = reresolve()?;
+                        retries = 0;
+                        continue 'retry;
+                    }
+                    thread::sleep(Duration::from_millis(200 << (retries - 1)));
                 }
-                reresolves += 1;
-                *url = reresolve()?;
-                retries = 0;
-                continue 'retry;
+                Ok(stream) => {
+                    let _ = std::fs::remove_file(path);
+                    return Err(format!("HTTP {}", stream.status));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(path);
+                    return Err(e.to_string());
+                }
             }
-            thread::sleep(Duration::from_millis(200 << (retries - 1)));
         };
-        if !matches!(response.status, 200 | 206) {
-            let _ = std::fs::remove_file(path);
-            return Err(format!("HTTP {}", response.status));
-        }
         if total.is_none() {
-            total = response
+            total = stream
                 .headers
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("content-range"))
                 .and_then(|(_, value)| value.rsplit('/').next())
                 .and_then(|n| n.trim().parse::<u64>().ok());
         }
-        let done = response.status == 200 || total.is_some_and(|t| offset + response.body.len() as u64 >= t);
-        if response.status == 200 && offset > 0 {
-            break; // server ignored Range and resent the whole body; already complete on disk
+        if stream.status == 200 {
+            // Server ignored Range: rewind and stream the whole body as-is.
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            file.set_len(0).map_err(|e| e.to_string())?;
+            offset = 0;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = stream.reader.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                offset += n as u64;
+                if offset > MAX_BYTES {
+                    let _ = std::fs::remove_file(path);
+                    return Err("arquivo maior que 4 GiB".into());
+                }
+            }
+            break 'chunks;
         }
-        file.write_all(&response.body).map_err(|e| e.to_string())?;
-        offset += response.body.len() as u64;
-        if done || offset > 256 * 1024 * 1024 {
-            break;
+        let mut remaining = end - offset;
+        let before = offset;
+        let mut buf = [0u8; 16 * 1024];
+        while remaining > 0 {
+            let take = remaining.min(buf.len() as u64) as usize;
+            let n = stream.reader.read(&mut buf[..take]).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            remaining -= n as u64;
+            offset += n as u64;
+        }
+        if offset > MAX_BYTES {
+            let _ = std::fs::remove_file(path);
+            return Err("arquivo maior que 4 GiB".into());
+        }
+        if offset == before {
+            // Zero progress: EOF only when the previous chunk already short-read (server at
+            // end of file without Content-Range); a first zero-progress 206 is a truncated body.
+            if short_before && total.is_none() {
+                break 'chunks;
+            }
+            let _ = std::fs::remove_file(path);
+            return Err("resposta curta do servidor".into());
+        }
+        short_before = remaining > 0;
+        if total.is_some_and(|t| offset >= t) {
+            break 'chunks;
         }
     }
     Ok(())
@@ -1120,6 +1199,28 @@ fn apply_resume_hint(control: &Control) {
     }
 }
 
+/// Subsonic song session: mint the stream URL with the configured server, download it in
+/// bounded ranges (LAN servers may be plain http), then decode the finite temp file.
+unsafe fn play_subsonic(id: u64, station: &Station, control: &Control, events: &Sender<Command>) -> Result<(), String> {
+    let Some((config, secret)) = control.settings.subsonic.lock().unwrap().clone() else {
+        return Err("Subsonic não configurado".into());
+    };
+    let client = crate::subsonic::Client::new(config, &secret)?;
+    apply_resume_hint(control);
+    let url = client.stream_url(&station.uuid);
+    let stem = format!(
+        "subsonic-{}",
+        station.uuid.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(48).collect::<String>()
+    );
+    let ext = if station.codec.is_empty() { "bin" } else { station.codec.as_str() };
+    let song_id = station.uuid.clone();
+    let path = download_url_temp(&url, &[], &stem, ext, false, true, move || Ok(client.stream_url(&song_id)))?;
+    *control.settings.source_label.lock().unwrap() = "Subsonic".to_owned();
+    let result = play_vod_file(id, station, control, events, &path);
+    let _ = std::fs::remove_file(path);
+    result
+}
+
 /// Podcast episode session: IMFSourceReader over the file URL directly, falling back to a
 /// full download when the host refuses MF's opener. A stored resume hint seeds the first seek.
 unsafe fn play_podcast(id: u64, station: &Station, control: &Control, events: &Sender<Command>) -> Result<(), String> {
@@ -1139,7 +1240,8 @@ unsafe fn play_podcast(id: u64, station: &Station, control: &Control, events: &S
                     .take(48)
                     .collect::<String>()
             );
-            let path = download_url_temp(url, &[], &stem, podcast_ext(url), || Err("sem re-resolve".into()))?;
+            let path =
+                download_url_temp(url, &[], &stem, podcast_ext(url), false, false, || Err("sem re-resolve".into()))?;
             let result = play_vod_file(id, station, control, events, &path);
             let _ = std::fs::remove_file(path);
             result
@@ -1365,6 +1467,7 @@ mod tests {
                 position_secs: AtomicU64::new(0),
                 seek_request: Mutex::new(None),
                 addons: Mutex::new(Vec::new()),
+                subsonic: Mutex::new(None),
                 source_label: Mutex::new(String::new()),
                 duration_hint: AtomicU64::new(0),
                 eq_preset: AtomicU8::new(0),

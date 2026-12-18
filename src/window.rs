@@ -78,9 +78,20 @@ fn yt_client() -> &'static taskbar_radio_atlas_bsk::yt::Client {
 fn progress_key(slot_url: &str) -> Option<String> {
     if let Some(url) = slot_url.strip_prefix("pod:") {
         Some(url.to_owned())
+    } else if let Some(path) = slot_url.strip_prefix("file:") {
+        Some(path.to_owned())
     } else {
-        slot_url.strip_prefix("file:").map(str::to_owned)
+        slot_url.strip_prefix("subsonic:").map(str::to_owned)
     }
+}
+
+fn subsonic_client() -> std::result::Result<taskbar_radio_atlas_bsk::subsonic::Client, String> {
+    let store = StateStore::new().map_err(|e| e.to_string())?;
+    let state = store.load().map_err(|e| e.to_string())?;
+    let config = state.subsonic.ok_or_else(|| "Subsonic não configurado — use --subsonic add".to_string())?;
+    let secret = taskbar_radio_atlas_bsk::subsonic::b64_decode(&state.subsonic_secret)
+        .ok_or_else(|| "segredo Subsonic inválido".to_string())?;
+    taskbar_radio_atlas_bsk::subsonic::Client::new(config, &secret)
 }
 
 fn epoch_secs() -> u64 {
@@ -96,6 +107,7 @@ enum Done {
     Lyrics(String, Option<taskbar_radio_atlas_bsk::lyrics::LyricsHit>),
     PodcastFeed(std::result::Result<Vec<taskbar_radio_atlas_bsk::podcasts::Episode>, String>),
     LocalFiles(std::result::Result<Vec<Station>, String>),
+    SubsonicSearch(Request, std::result::Result<Vec<taskbar_radio_atlas_bsk::subsonic::Song>, String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -368,7 +380,7 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
 
     let store = StateStore::new().ok();
     let saved = store.as_ref().map(|s| s.load());
-    let (volume, output, allow_fake_ip, reconnect, recording, addons, eq_preset) = match &saved {
+    let (volume, output, allow_fake_ip, reconnect, recording, addons, eq_preset, subsonic_cfg) = match &saved {
         Some(Ok(state)) => (
             state.volume,
             state.output.clone(),
@@ -377,8 +389,9 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
             state.recording,
             state.addons.clone(),
             state.eq_preset.clone(),
+            state.subsonic.clone().zip(taskbar_radio_atlas_bsk::subsonic::b64_decode(&state.subsonic_secret)),
         ),
-        _ => (70, String::new(), false, false, false, Vec::new(), "flat".to_owned()),
+        _ => (70, String::new(), false, false, false, Vec::new(), "flat".to_owned(), None),
     };
     let raw = hwnd.0 as isize;
     let player = Player::new(volume, &output, move || {
@@ -387,6 +400,7 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
     player.set_reconnect(reconnect);
     player.set_recording(recording);
     player.set_addons(addons);
+    player.set_subsonic(subsonic_cfg);
     player.set_eq_preset(
         taskbar_radio_atlas_bsk::player::eq::EqPreset::from_name(&eq_preset).map(|p| p.id()).unwrap_or(0),
     );
@@ -571,6 +585,16 @@ pub fn bar_volume(step: i32) {
 
 pub fn copy_text(text: &str) -> bool {
     with_app(|app| unsafe { copy_to_clipboard(app.hwnd, text).is_ok() })
+}
+
+/// Open the panel on the Subsonic search surface (widget menu entry).
+pub fn show_subsonic() {
+    show();
+    with_app(|app| {
+        let effects = app.atlas.show_subsonic();
+        app.run_effects(effects);
+        app.invalidate();
+    });
 }
 
 /// Open the panel on the local music folder surface (widget menu entry).
@@ -934,6 +958,22 @@ impl App {
         for effect in effects {
             match effect {
                 Effect::Fetch(request) => {
+                    if let Request::SubsonicSearch(_) = &request {
+                        let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
+                        std::thread::spawn(move || {
+                            let result = match &request {
+                                Request::SubsonicSearch(text) => {
+                                    subsonic_client().and_then(|client| client.search(text, 50))
+                                }
+                                _ => unreachable!(),
+                            };
+                            let _ = tx.send(Done::SubsonicSearch(request, result));
+                            unsafe {
+                                let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
+                            }
+                        });
+                        continue;
+                    }
                     if let Request::TrackSearch(_) = &request {
                         let (tx, hwnd) = (self.tx.clone(), self.hwnd.0 as isize);
                         std::thread::spawn(move || {
@@ -968,6 +1008,7 @@ impl App {
                             Request::ByLanguage(language) => client.by_language(language),
                             // Intercepted before this spawn; kept for exhaustiveness.
                             Request::TrackSearch(_) => Ok(Vec::new()),
+                            Request::SubsonicSearch(_) => Ok(Vec::new()),
                         };
                         let _ = tx.send(Done::Fetch(request, result));
                         unsafe {
@@ -1006,6 +1047,21 @@ impl App {
                             let _ = PostMessageW(HWND(hwnd as _), WM_DONE, WPARAM(0), LPARAM(0));
                         }
                     });
+                }
+                Effect::PlaySubsonic(songs, index) => {
+                    self.player_error.clear();
+                    if let Some(song) = songs.get(index) {
+                        let hint = self
+                            .store
+                            .as_ref()
+                            .and_then(|s| s.load().ok())
+                            .and_then(|state| {
+                                state.podcast_progress.iter().find(|p| p.url == song.id).map(|p| p.position_secs)
+                            })
+                            .unwrap_or(0);
+                        self.player.set_resume_hint(hint);
+                    }
+                    self.player.play_subsonic(songs, index);
                 }
                 Effect::PlayPodcasts(episodes, index) => {
                     self.player_error.clear();
@@ -1107,6 +1163,14 @@ impl App {
                         self.schedule_expansion(1200);
                     }
                     self.run_effects(effects);
+                }
+                Done::SubsonicSearch(request, result) => {
+                    if let Err(e) = &result {
+                        crate::diag::event("catalog", e);
+                    }
+                    let effects = self.atlas.apply_subsonic_results(request, result);
+                    self.run_effects(effects);
+                    self.invalidate();
                 }
                 Done::LocalFiles(result) => {
                     match result {
@@ -2112,8 +2176,8 @@ impl App {
             return;
         }
         let text = self.edit_text();
-        if self.atlas.mode() == Mode::TrackSearch {
-            // No local preview for track search: debounced remote fetch only.
+        if matches!(self.atlas.mode(), Mode::TrackSearch | Mode::SubsonicSearch) {
+            // No local preview for remote searches: debounced remote fetch only.
             unsafe {
                 if text.trim().is_empty() {
                     let _ = KillTimer(self.hwnd, TIMER_SEARCH);
@@ -2932,7 +2996,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 TIMER_SEARCH => {
                     let _ = KillTimer(hwnd, TIMER_SEARCH);
                     // Leaving search (tabs, random, a country) cancels the pending debounce.
-                    if app.atlas.mode() == Mode::Search {
+                    if matches!(app.atlas.mode(), Mode::Search | Mode::TrackSearch | Mode::SubsonicSearch) {
                         let text = app.edit_text();
                         let effects = app.atlas.search(&text);
                         app.run_effects(effects);

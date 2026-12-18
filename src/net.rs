@@ -40,6 +40,9 @@ pub struct Options {
     pub max_body: usize,
     pub https_only: bool,
     pub allow_fake_ip: bool,
+    /// User-configured private destinations (Subsonic LAN server): skip the public-only rule
+    /// (cloud metadata stays blocked). Off for all directory/catalog traffic.
+    pub allow_private: bool,
     pub headers: Vec<(String, String)>,
     /// Endless bodies (radio streams): once headers arrive, each read waits up to this long
     /// instead of counting against `timeout`.
@@ -57,6 +60,7 @@ impl Default for Options {
             max_body: 4_194_304,
             https_only: false,
             allow_fake_ip: false,
+            allow_private: false,
             headers: Vec::new(),
             idle_timeout: None,
             cancel: None,
@@ -357,11 +361,13 @@ fn request(url: &Url, opts: &Options, deadline: Instant, method: &str, body: Opt
     let addresses: Vec<SocketAddr> = if opts.allow_loopback_for_tests && url.host == "localhost" {
         vec![SocketAddr::from(([127, 0, 0, 1], url.port))]
     } else {
-        crate::netguard::check_host(&url.host, url.port, opts.allow_fake_ip).map_err(Error::Guard)?
+        crate::netguard::check_host_private(&url.host, url.port, opts.allow_fake_ip, opts.allow_private)
+            .map_err(Error::Guard)?
     };
     #[cfg(not(test))]
     let addresses: Vec<SocketAddr> =
-        crate::netguard::check_host(&url.host, url.port, opts.allow_fake_ip).map_err(Error::Guard)?;
+        crate::netguard::check_host_private(&url.host, url.port, opts.allow_fake_ip, opts.allow_private)
+            .map_err(Error::Guard)?;
     let mut last = None;
     let mut socket = None;
     for addr in addresses {
