@@ -1083,7 +1083,13 @@ fn download_video_temp(
 }
 
 fn temp_path(stem: &str, ext: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("radio-vod-{}-{stem}.{ext}", std::process::id()))
+    // Stems carry slot uuids (`vid:`/`pod:` prefixes are illegal in Windows file names).
+    let safe: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' })
+        .take(48)
+        .collect();
+    std::env::temp_dir().join(format!("radio-vod-{}-{safe}.{ext}", std::process::id()))
 }
 
 fn yt_temp_ext(mime: &str) -> &'static str {
@@ -1876,6 +1882,14 @@ mod tests {
             }),
             tx,
         }
+    }
+
+    #[test]
+    fn temp_path_stem_is_windows_safe() {
+        let path = temp_path("vid:dQw4w9WgXcQ", "mp4");
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(!name.contains(':'), "{name}");
+        assert!(name.ends_with(".mp4"), "{name}");
     }
 
     #[test]

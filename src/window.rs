@@ -1321,7 +1321,8 @@ impl App {
                     if let Err(e) = &result {
                         crate::diag::event("catalog", e);
                     }
-                    self.atlas.apply_podcast_shows(result);
+                    let effects = self.atlas.apply_podcast_shows(result);
+                    self.run_effects(effects);
                 }
                 Done::PodcastShow(result) => {
                     if let Err(e) = &result {

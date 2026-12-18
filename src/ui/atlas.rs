@@ -477,6 +477,20 @@ impl Atlas {
         effects
     }
 
+    /// (source is recent?, slot kind) behind a kind-filtered saved mode (F13).
+    fn saved_filter(mode: Mode) -> Option<(bool, u8)> {
+        Some(match mode {
+            Mode::RadioFavorites => (false, model::KIND_RADIO),
+            Mode::RadioRecent => (true, model::KIND_RADIO),
+            Mode::TrackFavorites => (false, model::KIND_TRACK),
+            Mode::TrackRecent => (true, model::KIND_TRACK),
+            Mode::VideoFavorites => (false, model::KIND_VIDEO),
+            Mode::VideoRecent => (true, model::KIND_VIDEO),
+            Mode::PodRecent => (true, model::KIND_PODCAST),
+            _ => return None,
+        })
+    }
+
     /// Saved list of one slot kind (per-mode Favoritos/Recentes tabs, F13).
     pub fn show_saved_kind(&mut self, mode: Mode, kind: u8) -> Vec<Effect> {
         let recent = matches!(mode, Mode::RadioRecent | Mode::TrackRecent | Mode::VideoRecent | Mode::PodRecent);
@@ -688,10 +702,16 @@ impl Atlas {
     }
 
     /// Show-search completion: rows are `podshow:<browseId>` pseudo-stations (F13).
-    pub fn apply_podcast_shows(&mut self, result: Result<Vec<crate::yt::PodcastShowRef>, String>) {
+    pub fn apply_podcast_shows(&mut self, result: Result<Vec<crate::yt::PodcastShowRef>, String>) -> Vec<Effect> {
         self.fetching = None;
+        if let Some(queued) = self.queued.take() {
+            if self.still_wanted(&queued) {
+                return self.start_fetch(queued).into_iter().collect();
+            }
+            return Vec::new();
+        }
         if self.mode() != Mode::PodcastSearch {
-            return;
+            return Vec::new();
         }
         match result {
             Ok(shows) => {
@@ -713,6 +733,7 @@ impl Atlas {
                 self.set_list(Mode::PodcastSearch, Vec::new(), false);
             }
         }
+        Vec::new()
     }
 
     /// One show's episodes as tracks in the discovery list (F13).
@@ -1182,6 +1203,11 @@ impl Atlas {
         let keep = self.selected_station().map(|s| s.uuid.clone());
         self.favorites = state.favorites;
         self.recent = state.recent;
+        // Kind-filtered saved lists are snapshots: rebuild so toggles/plays show at once (F13).
+        if let Some((recent, kind)) = Self::saved_filter(self.mode()) {
+            let source = if recent { self.recent.clone() } else { self.favorites.clone() };
+            self.filtered = source.into_iter().filter(|s| model::slot_kind(&s.uuid) == kind).collect();
+        }
         if !self.remote() {
             let index = keep
                 .and_then(|u| model::index_by_uuid(self.display(), &u))
@@ -1475,6 +1501,36 @@ mod tests {
             Ok(crate::yt::SearchPage { tracks: vec![], continuation: None }),
         );
         assert_eq!(atlas.display().len(), 2);
+    }
+
+    #[test]
+    fn saved_kind_lists_rebuild_on_apply_state() {
+        let mut atlas = Atlas::new();
+        atlas.show_saved_kind(Mode::RadioFavorites, model::KIND_RADIO);
+        assert!(atlas.display().is_empty());
+        atlas.apply_state(State {
+            favorites: vec![station("r1", "US"), Station { uuid: "dQw4w9WgXcQ".into(), ..Default::default() }],
+            recent: vec![],
+            volume: 70,
+            output: String::new(),
+            allow_fake_ip: false,
+            reconnect: false,
+            recording: false,
+            listenbrainz_token: String::new(),
+            update_checked: String::new(),
+            addons: Vec::new(),
+            history: Vec::new(),
+            eq_preset: "flat".into(),
+            podcasts: Vec::new(),
+            podcast_progress: Vec::new(),
+            music_dir: String::new(),
+            ui_mode: 0,
+            subsonic: None,
+            subsonic_secret: String::new(),
+        });
+        // Only the radio favorite shows; the track slot stays out of the radio list.
+        assert_eq!(atlas.display().len(), 1);
+        assert_eq!(atlas.display()[0].uuid, "r1");
     }
 
     #[test]
