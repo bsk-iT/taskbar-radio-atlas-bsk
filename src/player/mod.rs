@@ -1162,7 +1162,7 @@ fn download_ranges(
         if offset == before {
             // Zero progress: EOF only when the previous chunk already short-read (server at
             // end of file without Content-Range); a first zero-progress 206 is a truncated body.
-            if short_before {
+            if short_before && total.is_none() {
                 break 'chunks;
             }
             let _ = std::fs::remove_file(path);
