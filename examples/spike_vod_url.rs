@@ -77,62 +77,6 @@ fn run() -> Result<(), String> {
     }
     let (identity, mut choice) = chosen.ok_or("nenhum cliente com mídia acessível")?;
     println!("RESULT resolved client={} itag={} mime={}", choice.client_name, choice.itag, choice.mime);
-    // Fase 0 diagnostic (SPIKE_MODE=full|big): is the ~917 KiB ceiling per-request-count
-    // (64 KiB ranges x14) or per-byte/IP? A single full GET or 4 MiB ranges tell.
-    if let Ok(mode) = std::env::var("SPIKE_MODE") {
-        let mk = |headers: Vec<(String, String)>, max_body: usize| net::Options {
-            connect_timeout: std::time::Duration::from_secs(10),
-            timeout: std::time::Duration::from_secs(120),
-            max_body,
-            https_only: true,
-            headers,
-            ..Default::default()
-        };
-        if mode == "full" {
-            let opts = mk(choice.media_headers.clone(), 268_435_456);
-            match net::get(&choice.url, &opts) {
-                Ok(r) => println!(
-                    "RESULT fullget status={} len={} content_length={:?}",
-                    r.status,
-                    r.body.len(),
-                    r.header("content-length")
-                ),
-                Err(e) => println!("RESULT fullget err={e}"),
-            }
-        } else if mode == "big" {
-            const BIG: u64 = 4 * 1024 * 1024;
-            let mut offset = 0u64;
-            let mut total: Option<u64> = None;
-            loop {
-                let end = (offset + BIG).min(total.unwrap_or(u64::MAX));
-                let mut headers = choice.media_headers.clone();
-                headers.push(("Range".to_owned(), format!("bytes={offset}-{}", end - 1)));
-                match net::get(&choice.url, &mk(headers, BIG as usize)) {
-                    Ok(r) => {
-                        println!("RESULT big status={} offset={offset} len={}", r.status, r.body.len());
-                        if !matches!(r.status, 200 | 206) || r.body.is_empty() {
-                            break;
-                        }
-                        if total.is_none() {
-                            if let Some(cr) = r.header("content-range") {
-                                total = cr.rsplit('/').next().and_then(|s| s.parse::<u64>().ok());
-                            }
-                        }
-                        offset += r.body.len() as u64;
-                        if total == Some(offset) {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        println!("RESULT big err={e} offset={offset}");
-                        break;
-                    }
-                }
-            }
-            println!("RESULT big_done offset={offset} total={total:?}");
-        }
-        return Ok(());
-    }
     let mut capped = false;
     let mut decode = || -> Result<(), String> {
         let _com = unsafe { Com::init().map_err(hr)? };
