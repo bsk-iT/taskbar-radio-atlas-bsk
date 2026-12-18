@@ -23,7 +23,7 @@ fn probe(path: &str) {
         }
     };
     println!("VPROBE file={path} open=OK");
-    for index in [0u32, MF_SOURCE_READER_FIRST_VIDEO_STREAM.0, MF_SOURCE_READER_FIRST_AUDIO_STREAM.0] {
+    for index in [0u32, MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32] {
         match unsafe { reader.GetNativeMediaType(index, 0) } {
             Ok(mt) => {
                 let major = unsafe { mt.GetGUID(&MF_MT_MAJOR_TYPE) }.unwrap_or_default();
@@ -39,7 +39,7 @@ fn probe(path: &str) {
             Err(e) => println!("VPROBE stream={index} native=ERR {}", hr(e)),
         }
     }
-    let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0;
+    let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     let native = unsafe { reader.GetNativeMediaType(video, 0) };
     let Ok(native) = native else { return };
     let frame64 = unsafe { native.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(0);
