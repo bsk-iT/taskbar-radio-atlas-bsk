@@ -861,7 +861,8 @@ mod tests {
     #[test]
     fn shows_parse_only_mpsp_rows() {
         let mut item = list_item("ignored", "My Show", "Some Author", "x");
-        item["navigationEndpoint"] = json!({ "browseEndpoint": { "browseId": "MPSP123" } });
+        item["musicResponsiveListItemRenderer"]["navigationEndpoint"] =
+            json!({ "browseEndpoint": { "browseId": "MPSP123" } });
         let response = json!({ "contents": { "sectionListRenderer": { "contents": [
             { "musicShelfRenderer": { "contents": [item, list_item("v2", "Not A Show", "Nope", "1:00")] } }
         ] } } });
