@@ -119,7 +119,8 @@ enum Hit {
     Random,
     Globe,
     Tab(usize),
-    ModeSeg(usize),
+    ModePrev,
+    ModeNext,
     Row(usize),
     RowFavorite(usize),
     Scrollbar,
@@ -155,20 +156,31 @@ impl UiMode {
             _ => Self::Radio,
         }
     }
-    fn from_index(i: usize) -> Self {
-        Self::from_u8(i.min(3) as u8)
-    }
     fn word(self) -> &'static str {
         match self {
-            Self::Radio => "BSK RADIO",
-            Self::Music => "BSK MUSIC",
-            Self::Video => "BSK VIDEO",
-            Self::Podcast => "BSK PODCAST",
+            Self::Radio => "BSK < RADIO >",
+            Self::Music => "BSK < MUSIC >",
+            Self::Video => "BSK < VIDEO >",
+            Self::Podcast => "BSK < PODCAST >",
+        }
+    }
+    fn prev(self) -> Self {
+        match self {
+            Self::Radio => Self::Podcast,
+            Self::Music => Self::Radio,
+            Self::Video => Self::Music,
+            Self::Podcast => Self::Video,
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Self::Radio => Self::Music,
+            Self::Music => Self::Video,
+            Self::Video => Self::Podcast,
+            Self::Podcast => Self::Radio,
         }
     }
 }
-
-const MODE_LABELS: [&str; 4] = ["RÁDIO", "MÚSICA", "VÍDEO", "PODCASTS"];
 
 /// One tab of the current UI mode, mapped to its atlas activation.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -275,6 +287,7 @@ struct App {
     err_expanded: bool,
     ui_mode: UiMode,
     logo_rows: Vec<String>,
+    arrow_cols: (usize, usize, usize),
     volume: u8,
     volume_pending: bool,
     outputs: Vec<Output>,
@@ -539,6 +552,7 @@ unsafe fn start(client: Client, bench: bool, open: bool) -> Result<()> {
         err_expanded: false,
         ui_mode: UiMode::from_u8(ui_mode_idx),
         logo_rows: layout::logo_rows(UiMode::from_u8(ui_mode_idx).word()),
+        arrow_cols: layout::arrow_cols(UiMode::from_u8(ui_mode_idx).word()),
         volume,
         volume_pending: false,
         outputs: Vec::new(),
@@ -953,10 +967,8 @@ impl App {
         }
         let tabs: Vec<f32> =
             self.tab_defs().iter().map(|(label, _)| self.fonts.measure(label, &self.fonts.caption)).collect();
-        let modes: Vec<f32> = MODE_LABELS.iter().map(|t| self.fonts.measure(t, &self.fonts.caption_bold)).collect();
-        let title_w = self.logo_rows.first().map_or(0.0, |r| r.len() as f32 * layout::LOGO_PIXEL);
         let count = self.fonts.measure(&self.signal_text(), &self.fonts.caption);
-        self.layout = Layout::new(w, h, &tabs, count, self.track_visible(), &modes, title_w);
+        self.layout = Layout::new(w, h, &tabs, count, self.track_visible(), self.arrow_cols);
         let g = self.layout.globe;
         self.globe.set_size(g.w as f64, g.h as f64);
         self.scroll = self.scroll.clamp(0.0, self.layout.max_scroll(self.atlas.display().len()));
@@ -1931,9 +1943,11 @@ impl App {
                 return hit;
             }
         }
-        for (i, rect) in l.modes.iter().enumerate() {
-            if rect.contains(x, y) {
-                return Hit::ModeSeg(i);
+        for (hit, rect) in [(Hit::ModePrev, l.mode_arrows.first()), (Hit::ModeNext, l.mode_arrows.get(1))] {
+            if let Some(rect) = rect {
+                if rect.contains(x, y) {
+                    return hit;
+                }
             }
         }
         if l.globe.contains(x, y) {
@@ -2096,6 +2110,7 @@ impl App {
         }
         self.ui_mode = mode;
         self.logo_rows = layout::logo_rows(mode.word());
+        self.arrow_cols = layout::arrow_cols(mode.word());
         if let Some(store) = &self.store {
             let _ = store.set_ui_mode(mode as u8);
         }
@@ -2120,7 +2135,8 @@ impl App {
                 let effects = self.atlas.tune_random();
                 self.run_effects(effects);
             }
-            Hit::ModeSeg(i) => self.set_ui_mode(UiMode::from_index(i)),
+            Hit::ModePrev => self.set_ui_mode(self.ui_mode.prev()),
+            Hit::ModeNext => self.set_ui_mode(self.ui_mode.next()),
             Hit::Tab(i) => {
                 let act = self.tab_defs().get(i).map(|d| d.1);
                 let effects = match act {
@@ -2720,42 +2736,26 @@ impl App {
 
     fn paint_header(&self, c: &Canvas) {
         let (l, t) = (&self.layout, &self.theme);
-        // Equalizer mark (the widget's own icon) in the theme's base accent, then the lettering
-        // with the theme's diagonal gradient. The brand mark keeps its original colour: the
-        // dynamic cover-art tint (`theme.accent`) applies to player/selection only.
-        let brand = theme::Theme::new(t.light).accent;
-        let m = l.mark;
-        let bar_w = m.w / 7.0;
-        for (i, level) in [0.55f32, 1.0, 0.7, 0.4].iter().enumerate() {
-            let h = m.h * level;
-            c.round(Rect::new(m.x + bar_w * i as f32 * 2.0, m.bottom() - h, bar_w, h), 1.0, brand, 1.0);
-        }
+        // Wordmark only (F14): no mark icon, no segmented control. The `<`/`>` pixel arrows
+        // flank the mode word and tint with the accent on hover; letters keep the gradient.
+        // The dynamic cover-art tint (`theme.accent`) applies to player/selection only.
         let rows = self.logo_rows.len().max(1);
         let cols = self.logo_rows.first().map_or(1, |r| r.len()).max(1);
         let px = if l.title.w > 0.0 { l.title.w / cols as f32 } else { 0.0 };
+        let (prev_col, next_col, _) = self.arrow_cols;
         if px > 0.0 {
             for (row, line) in self.logo_rows.iter().enumerate() {
                 for (col, cell) in line.bytes().enumerate() {
                     if cell == b'X' {
                         let shade = (col as f64 / (cols - 1) as f64 + row as f64 / (rows - 1) as f64) / 2.0;
                         let r = Rect::new(l.title.x + col as f32 * px, l.title.y + row as f32 * px, px, px);
-                        c.fill(r, theme::gradient(t.logo, shade), 1.0);
+                        let arrow_hot = (col >= prev_col && col < prev_col + 3 && self.hot(Hit::ModePrev))
+                            || (col >= next_col && col < next_col + 3 && self.hot(Hit::ModeNext));
+                        let rgb = if arrow_hot { t.accent } else { theme::gradient(t.logo, shade) };
+                        c.fill(r, rgb, 1.0);
                     }
                 }
             }
-        }
-        for (i, label) in MODE_LABELS.iter().enumerate() {
-            let Some(seg) = l.modes.get(i) else { continue };
-            let active = i as u8 == self.ui_mode as u8;
-            if active {
-                c.round(*seg, 10.0, t.accent, 1.0);
-            } else if self.hot(Hit::ModeSeg(i)) {
-                c.round(*seg, 10.0, t.hover_fill(), 1.0);
-            } else {
-                c.outline(*seg, 10.0, t.foreground, 0.15, 1.0);
-            }
-            let (rgb, alpha) = if active { (t.background, 1.0) } else { (t.foreground, 0.72) };
-            c.text(*seg, label, &c.fonts.caption_bold, rgb, alpha, Align::Centre);
         }
         let focused = self.focus == Some(Hit::Search);
         c.round(l.search, 4.0, t.control_fill(), 1.0);
@@ -2778,24 +2778,33 @@ impl App {
             return Ok(());
         }
         if self.ui_mode != UiMode::Radio {
-            // Stage per mode: live video frames / album cover / podcast image.
+            // Stage per mode: live video frames / album cover / podcast image, clipped to the stage.
             c.fill(l.map, t.map_background(), 1.0);
-            if self.ui_mode == UiMode::Video {
+            unsafe {
+                target.PushAxisAlignedClip(&d2d(l.map));
+            }
+            let painted = if self.ui_mode == UiMode::Video {
                 let frame = self.status.video_frame.clone();
                 if let Some(frame) = &frame {
-                    self.paint_video_frame(target, l.globe, frame)?;
+                    self.paint_video_frame(target, l.globe, frame)
                 } else if self.logo_shown() {
-                    self.paint_logo(target, l.globe)?;
+                    self.paint_logo(target, l.globe)
                 } else {
                     c.round(l.globe, 8.0, t.control_fill(), 1.0);
                     c.text(l.globe, "Nada tocando", &c.fonts.body, t.foreground, 0.56, Align::Centre);
+                    Ok(())
                 }
             } else if self.logo_shown() {
-                self.paint_logo(target, l.globe)?;
+                self.paint_logo(target, l.globe)
             } else {
                 c.round(l.globe, 8.0, t.control_fill(), 1.0);
                 c.text(l.globe, "Nada tocando", &c.fonts.body, t.foreground, 0.56, Align::Centre);
+                Ok(())
+            };
+            unsafe {
+                target.PopAxisAlignedClip();
             }
+            painted?;
             c.fill(Rect::new(0.0, l.map.bottom() - 1.0, l.width, 1.0), t.foreground, 0.12);
             return Ok(());
         }
@@ -2994,7 +3003,15 @@ impl App {
             } else {
                 "Ao vivo"
             };
-            let queue = if s.count > 1 { format!(" · {} estações na fila", s.count) } else { String::new() };
+            let queue = if s.count > 1 {
+                let word = match station.map(|st| model::slot_kind(&st.uuid)) {
+                    Some(kind) if kind != model::KIND_RADIO => "faixas",
+                    _ => "estações",
+                };
+                format!(" · {} {word} na fila", s.count)
+            } else {
+                String::new()
+            };
             let source = if s.source_label.is_empty() { String::new() } else { format!(" · {}", s.source_label) };
             (format!("{state}{queue}{source}"), false)
         };
@@ -3150,7 +3167,8 @@ impl App {
                     },
                 )?);
             }
-            let scale = r.w / logo.width.max(logo.height) as f32;
+            // Fit inside the rect on BOTH axes (width-only scaling overflowed square covers).
+            let scale = (r.w / logo.width.max(1) as f32).min(r.h / logo.height.max(1) as f32);
             let (w, h) = (logo.width as f32 * scale, logo.height as f32 * scale);
             let dest = Rect::new(r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0, w, h);
             target.DrawBitmap(
@@ -3209,7 +3227,8 @@ impl App {
         Some(match hit {
             Hit::Random => l.random,
             Hit::Tab(i) => l.tabs.get(i).copied().map(|r| r.inset(2.0, layout::EDGE))?,
-            Hit::ModeSeg(i) => l.modes.get(i).copied().map(|r| r.inset(2.0, 2.0))?,
+            Hit::ModePrev => l.mode_arrows.first().copied().map(|r| r.inset(2.0, 2.0))?,
+            Hit::ModeNext => l.mode_arrows.get(1).copied().map(|r| r.inset(2.0, 2.0))?,
             Hit::PlayingFavorite => l.playing_favorite,
             Hit::Previous => l.previous,
             Hit::PlayPause => l.play,

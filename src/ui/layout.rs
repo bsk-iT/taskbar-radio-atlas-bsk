@@ -63,7 +63,7 @@ fn glyph(ch: char) -> [&'static str; 5] {
         'R' => ["XX.", "X.X", "XX.", "X.X", "X.X"],
         'A' => ["XXX", "X.X", "XXX", "X.X", "X.X"],
         'D' => ["XX.", "X.X", "X.X", "X.X", "XX."],
-        'I' => [".X.", ".X.", ".X.", ".X.", ".X."],
+        'I' => ["X", "X", "X", "X", "X"],
         'O' => ["XXX", "X.X", "X.X", "X.X", "XXX"],
         'M' => ["X.X", "XXX", "X.X", "X.X", "X.X"],
         'U' => ["X.X", "X.X", "X.X", "X.X", "XXX"],
@@ -72,11 +72,27 @@ fn glyph(ch: char) -> [&'static str; 5] {
         'E' => ["XXX", "X..", "XX.", "X..", "XXX"],
         'P' => ["XX.", "X.X", "XX.", "X..", "X.."],
         'T' => ["XXX", ".X.", ".X.", ".X.", ".X."],
+        '<' => ["..X", ".X.", "X..", ".X.", "..X"],
+        '>' => ["X..", ".X.", "..X", ".X.", "X.."],
         _ => ["...", "...", "...", "...", "..."],
     }
 }
 
-/// Pixel rows for a wordmark ("BSK RADIO" per UI mode); '.' is an empty cell.
+/// Column spans of a wordmark: (prev-arrow col, next-arrow col, total cols) for hit targets.
+pub fn arrow_cols(word: &str) -> (usize, usize, usize) {
+    let (mut prev, mut next, mut cols) = (0usize, 0usize, 0usize);
+    for ch in word.chars() {
+        match ch {
+            '<' => prev = cols,
+            '>' => next = cols,
+            _ => {}
+        }
+        cols += if ch == ' ' { 3 } else { glyph(ch)[0].len() + 1 };
+    }
+    (prev, next, cols.saturating_sub(1))
+}
+
+/// Pixel rows for a wordmark ("BSK < RADIO >" per UI mode); '.' is an empty cell.
 pub fn logo_rows(word: &str) -> Vec<String> {
     let mut rows = vec![String::new(); 5];
     for ch in word.chars() {
@@ -171,8 +187,8 @@ pub struct Layout {
     /// The equalizer mark and the lettering.
     pub mark: Rect,
     pub title: Rect,
-    /// UI-mode segmented control (radio / music / video / podcasts), header right.
-    pub modes: Vec<Rect>,
+    /// UI-mode switch arrows (`<` / `>` pixel glyphs flanking the mode word), header.
+    pub mode_arrows: Vec<Rect>,
     pub search: Rect,
     pub random: Rect,
     /// Everything under the header (the output menu may rise over the globe).
@@ -208,28 +224,21 @@ impl Layout {
         tab_widths: &[f32],
         count_width: f32,
         track: bool,
-        mode_widths: &[f32],
-        title_w: f32,
+        arrows: (usize, usize, usize),
     ) -> Self {
         let mut l = Layout { width, height, ..Default::default() };
         let header_h = EDGE + TITLE_H + SM + CONTROL + EDGE;
         l.header = Rect::new(0.0, 0.0, width, header_h);
-        l.mark = Rect::new(EDGE + XS, EDGE, TITLE_H, TITLE_H);
-        // Mode segmented control, right-aligned on the lettering row; the wordmark yields width.
-        let seg_h = 20.0;
-        let seg_pad = 7.0;
-        let seg_total: f32 = mode_widths.iter().map(|w| w + seg_pad * 2.0).sum::<f32>()
-            + XS * (mode_widths.len().saturating_sub(1) as f32);
-        let seg_y = EDGE + (TITLE_H - seg_h) / 2.0;
-        let mut seg_x = (width - EDGE - seg_total).max(0.0);
-        for w in mode_widths {
-            let rect_w = w + seg_pad * 2.0;
-            l.modes.push(Rect::new(seg_x, seg_y, rect_w, seg_h));
-            seg_x += rect_w + XS;
-        }
+        // No mark icon anymore (F14): the wordmark owns the row and the arrows flank the mode word.
+        l.mark = Rect::new(EDGE + XS, EDGE, 0.0, TITLE_H);
         let title_x = l.mark.right() + MD;
-        let title_avail = (l.modes.first().map_or(width, |m| m.x) - MD - title_x).max(0.0);
-        l.title = Rect::new(title_x, EDGE, title_w.min(title_avail), TITLE_H);
+        let (prev_col, next_col, total_cols) = arrows;
+        let title_w = (total_cols as f32 * LOGO_PIXEL).min((width - EDGE - title_x).max(0.0));
+        l.title = Rect::new(title_x, EDGE, title_w, TITLE_H);
+        let px = if total_cols > 0 { title_w / total_cols as f32 } else { 0.0 };
+        for col in [prev_col, next_col] {
+            l.mode_arrows.push(Rect::new(title_x + col as f32 * px, EDGE, 3.0 * px, TITLE_H));
+        }
         let row = EDGE + TITLE_H + SM;
         l.random = Rect::new(width - EDGE - CONTROL, row, CONTROL, CONTROL);
         l.search = Rect::new(EDGE, row, (l.random.x - XS - EDGE).max(0.0), CONTROL);
@@ -361,27 +370,27 @@ mod tests {
     #[test]
     fn lettering_row_keeps_the_globe_and_list_sizes() {
         // 640 without the row: globe 230.4, list = whatever was left; the row adds exactly 36.
-        let l = Layout::new(420.0, 676.0, &[40.0, 60.0, 50.0], 70.0, false, &[30.0, 30.0, 30.0, 30.0], 180.0);
+        let l = Layout::new(420.0, 676.0, &[40.0, 60.0, 50.0], 70.0, false, (17, 27, 31));
         assert!((l.map.h - 640.0 * 0.36).abs() < 0.01);
         assert_eq!(l.header.h, CONTROL + EDGE * 2.0 + TITLE_H + SM);
     }
 
     #[test]
     fn lettering_rows_align_and_fit_the_header() {
-        for word in ["BSK RADIO", "BSK MUSIC", "BSK VIDEO", "BSK PODCAST"] {
+        for word in ["BSK < RADIO >", "BSK < MUSIC >", "BSK < VIDEO >", "BSK < PODCAST >"] {
             let rows = logo_rows(word);
             assert!(rows.iter().all(|row| row.len() == rows[0].len()), "{word}");
             assert!(rows.iter().any(|row| row.contains('X')), "{word}");
         }
-        let l = Layout::new(420.0, 676.0, &[40.0, 60.0, 50.0], 70.0, false, &[30.0, 30.0, 30.0, 30.0], 180.0);
-        assert!(l.title.right() + MD <= l.modes[0].x && l.title.bottom() < l.search.y);
-        assert_eq!(l.modes.len(), 4);
+        let l = Layout::new(420.0, 676.0, &[40.0, 60.0, 50.0], 70.0, false, arrow_cols("BSK < RADIO >"));
+        assert!(l.title.right() <= l.width - EDGE && l.title.bottom() < l.search.y);
+        assert_eq!(l.mode_arrows.len(), 2);
         assert_eq!(l.search.bottom() + EDGE, l.header.bottom());
     }
 
     #[test]
     fn stacks_globe_tabs_list_and_player() {
-        let l = Layout::new(420.0, 640.0, &[40.0, 60.0, 50.0], 70.0, false, &[30.0, 30.0, 30.0, 30.0], 180.0);
+        let l = Layout::new(420.0, 640.0, &[40.0, 60.0, 50.0], 70.0, false, (17, 27, 31));
         assert_eq!(l.map.y, l.header.bottom());
         assert_eq!(l.tabs_bar.y, l.map.bottom());
         assert_eq!(l.list.y, l.tabs_bar.bottom());
@@ -389,12 +398,12 @@ mod tests {
         assert_eq!(l.player.bottom(), 640.0);
         assert!(l.globe.h >= 160.0 - EDGE * 2.0 && l.list.h >= ROW * 2.0);
         // A short panel keeps the list over the globe.
-        let l = Layout::new(420.0, 480.0, &[40.0, 60.0, 50.0], 70.0, true, &[30.0, 30.0, 30.0, 30.0], 180.0);
+        let l = Layout::new(420.0, 480.0, &[40.0, 60.0, 50.0], 70.0, true, (17, 27, 31));
         assert!(l.list.h >= ROW * 2.0 - 0.5);
         assert_eq!(l.row_at(l.list.y + 10.0, ROW * 2.0, 10), Some(2));
         assert_eq!(l.row_at(l.list.y + 10.0, 0.0, 0), None);
         // Too short for the globe: it and its captions go, nothing lands in the header.
-        let l = Layout::new(420.0, 264.0, &[40.0, 60.0, 50.0], 70.0, false, &[30.0, 30.0, 30.0, 30.0], 180.0);
+        let l = Layout::new(420.0, 264.0, &[40.0, 60.0, 50.0], 70.0, false, (17, 27, 31));
         assert_eq!(l.map.h, 0.0);
         assert!(l.globe.w == 0.0 && l.hint.w == 0.0 && l.count.w == 0.0);
         assert_eq!(l.tabs_bar.y, l.header.bottom());
@@ -403,7 +412,7 @@ mod tests {
 
     #[test]
     fn output_menu_stays_inside_the_panel() {
-        let l = Layout::new(420.0, 640.0, &[40.0, 60.0, 50.0], 70.0, true, &[30.0, 30.0, 30.0, 30.0], 180.0);
+        let l = Layout::new(420.0, 640.0, &[40.0, 60.0, 50.0], 70.0, true, (17, 27, 31));
         let (menu, list) = l.output_menu(40);
         assert!(menu.x >= 0.0 && menu.right() <= 420.0 && menu.y >= l.body.y);
         assert!(menu.bottom() <= l.output.y);
