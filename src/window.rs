@@ -1891,7 +1891,8 @@ impl App {
             }
             if let Some(row) = l.row_at(y, self.scroll, self.atlas.display().len()) {
                 let star = Rect::new(l.list.right() - layout::EDGE - layout::CONTROL, 0.0, layout::CONTROL, f32::MAX);
-                return if x >= star.x { Hit::RowFavorite(row) } else { Hit::Row(row) };
+                let star_ok = self.atlas.mode() != Mode::Lyrics && x >= star.x;
+                return if star_ok { Hit::RowFavorite(row) } else { Hit::Row(row) };
             }
             return Hit::None;
         }
@@ -2794,13 +2795,16 @@ impl App {
             let r = Rect::new(l.list.x, l.list.y + i as f32 * layout::ROW - self.scroll, l.list.w, layout::ROW);
             let is_playing = !playing.is_empty() && station.uuid == playing;
             let keyboard = self.atlas.selected() == Some(i) && self.atlas.keyboard_selection;
+            // The sounding lyric line (selection follows playback in Lyrics mode) is highlighted
+            // like the playing station: fill + accent bar + bold (F13 S2).
+            let lyric_active = self.atlas.mode() == Mode::Lyrics && self.atlas.selected() == Some(i);
             let hovered = matches!(self.hover, Hit::Row(h) | Hit::RowFavorite(h) if h == i);
-            if is_playing {
+            if is_playing || lyric_active {
                 c.fill(r, t.selected_fill(), 1.0);
             } else if hovered {
                 c.fill(r, t.hover_fill(), 1.0);
             }
-            if is_playing || keyboard {
+            if is_playing || keyboard || lyric_active {
                 c.fill(Rect::new(r.x, r.y, 2.0, r.h), t.accent, 1.0);
             }
             if keyboard && !is_playing && !hovered {
@@ -2813,8 +2817,13 @@ impl App {
                 layout::CONTROL,
                 layout::CONTROL,
             );
-            let text_w = star.x - layout::XS - (r.x + layout::EDGE);
-            let name_format = if is_playing { &c.fonts.body_bold } else { &c.fonts.body };
+            let lyrics_mode = self.atlas.mode() == Mode::Lyrics;
+            let text_w = if lyrics_mode {
+                r.right() - layout::EDGE - (r.x + layout::EDGE)
+            } else {
+                star.x - layout::XS - (r.x + layout::EDGE)
+            };
+            let name_format = if is_playing || lyric_active { &c.fonts.body_bold } else { &c.fonts.body };
             c.text(
                 Rect::new(r.x + layout::EDGE, r.y + 10.0, text_w, 18.0),
                 &station.name,
@@ -2832,13 +2841,18 @@ impl App {
                 0.56,
                 Align::Left,
             );
-            let favorite = self.atlas.is_favorite(&station.uuid);
-            if self.hot(Hit::RowFavorite(i)) {
-                c.round(star, 4.0, t.hover_fill(), 1.0);
+            if !lyrics_mode {
+                let favorite = self.atlas.is_favorite(&station.uuid);
+                if self.hot(Hit::RowFavorite(i)) {
+                    c.round(star, 4.0, t.hover_fill(), 1.0);
+                }
+                let (glyph, rgb, alpha) = if favorite {
+                    (glyph::STAR_FILLED, t.favorite, 1.0)
+                } else {
+                    (glyph::STAR, t.foreground, 0.72)
+                };
+                c.icon(star, glyph, &c.fonts.icon_small, rgb, alpha);
             }
-            let (glyph, rgb, alpha) =
-                if favorite { (glyph::STAR_FILLED, t.favorite, 1.0) } else { (glyph::STAR, t.foreground, 0.72) };
-            c.icon(star, glyph, &c.fonts.icon_small, rgb, alpha);
         }
         if let Some((_, thumb)) = self.scrollbar() {
             let hot = self.hover == Hit::Scrollbar || matches!(self.drag, Drag::Scroll { .. });
