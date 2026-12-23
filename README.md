@@ -1,14 +1,31 @@
-# taskbar-radio-atlas-bsk
+<p align="center">
+  <a href="https://github.com/bsk-iT"><img src="docs/brand/logo.svg" alt="BSK" width="130"></a>
+</p>
 
-Rádios ao vivo do mundo inteiro, direto da barra de tarefas do Windows 11: um widget na barra e um painel compacto com globo giratório, busca e player. Port nativo em Rust do [omarchy-radio-atlas](https://github.com/AksharP5/omarchy-radio-atlas) (Linux/Quickshell).
+<h1 align="center">taskbar-radio-atlas-bsk</h1>
+
+<p align="center"><strong>Rádios ao vivo do mundo inteiro, direto da barra de tarefas do Windows 11.</strong></p>
 
 <p align="center"><strong>Português</strong> · <a href="README.en.md">English</a></p>
+
+<p align="center">
+  <a href="https://github.com/bsk-iT/taskbar-radio-atlas-bsk/releases"><img src="https://img.shields.io/github/v/release/bsk-iT/taskbar-radio-atlas-bsk?label=release&color=ef4444&labelColor=24292f" alt="Última versão"></a>
+  <a href="https://github.com/bsk-iT/taskbar-radio-atlas-bsk/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/bsk-iT/taskbar-radio-atlas-bsk/ci.yml?branch=main&label=build&labelColor=24292f" alt="Build"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licen%C3%A7a-MIT-3b82f6?labelColor=24292f" alt="Licença MIT"></a>
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-2021-dea584?logo=rust&logoColor=white&labelColor=24292f" alt="Rust"></a>
+  <a href="#uso"><img src="https://img.shields.io/badge/Windows-11-0078d4?labelColor=24292f" alt="Windows 11"></a>
+  <a href="https://github.com/bsk-iT/taskbar-radio-atlas-bsk"><img src="https://img.shields.io/badge/open%20source-GitHub-8b5cf6?logo=github&labelColor=24292f" alt="Open source"></a>
+</p>
+
+<p align="center">Feito por <a href="https://github.com/bsk-iT">bsk-iT</a> · Port nativo em Rust do <a href="https://github.com/AksharP5/omarchy-radio-atlas">omarchy-radio-atlas</a>, de <a href="https://github.com/AksharP5">AksharP5</a></p>
 
 <p align="center">
   <img src="docs/screenshots/taskbar-radio-atlas-bsk.png" alt="Painel do Radio Atlas: busca, globo com os sinais das rádios, abas Mundo, Favoritos e Recentes, lista de estações e player" width="420">
 </p>
 
 ---
+
+Um widget na barra e um painel compacto com globo giratório, busca e player.
 
 **Baixar:** o `taskbar-radio-atlas-bsk.exe` fica em [Releases](https://github.com/bsk-iT/taskbar-radio-atlas-bsk/releases). Não precisa instalar.
 
